@@ -258,7 +258,7 @@ impl Progress {
 
   /// Disables drawing: the bar and its wrappers then only pass the data through.
   #[must_use]
-  pub fn disabled(mut self, on: bool) -> Self {
+  pub fn no_progress(mut self, on: bool) -> Self {
     self.disabled = on;
     self
   }
@@ -287,7 +287,7 @@ impl Progress {
     self
   }
 
-  /// Starts drawing the bar.
+  /// Starts drawing the bar; this needs an active Tokio runtime.
   ///
   /// Frames come from a Tokio task, which stops on [`Bar::finish`], when the bar is
   /// dropped or when `token` is canceled; the methods of the bar stay safe after that.

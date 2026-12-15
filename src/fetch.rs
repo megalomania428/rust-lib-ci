@@ -47,7 +47,7 @@ use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use crate::Output;
-use crate::exec::SharedOutput;
+use crate::SharedOutput;
 use crate::net::{self, ApiClient, Body, Proxy, Request, Timeouts};
 use crate::progress::{Bar, Progress};
 use crate::retry::{self, Backoff, Failure, Retry};
@@ -73,9 +73,14 @@ const AGENT: &str = concat!("rust-lib-ci/", env!("CARGO_PKG_VERSION"));
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-  /// The token was canceled.
+  /// The token was canceled; `last` is the failure of the last finished attempt when
+  /// the cancellation came during a pause between attempts.
   #[error("canceled")]
-  Canceled,
+  Canceled {
+    /// The failure the download was going to repeat after.
+    #[source]
+    last: Option<Box<Error>>,
+  },
   /// A setting has an unusable value; nothing was requested.
   #[error("invalid download settings: {0}")]
   Invalid(String),
@@ -184,7 +189,7 @@ impl From<net::Error> for Error {
       let _ = url.set_username("");
     }
     match err {
-      net::Error::Canceled => Self::Canceled,
+      net::Error::Canceled => Self::Canceled { last: None },
       net::Error::Invalid(what) => Self::Invalid(what.to_owned()),
       net::Error::Timeout { what, limit } => Self::Timeout { what, limit },
       err => Self::Http(err),
@@ -382,8 +387,7 @@ impl Download {
     self
   }
 
-  /// Sets the proxy source; tests and task 120 talk to local servers without one.
-  #[allow(dead_code, reason = "used by task 120")]
+  /// Sets the proxy source; `ghted` downloads pass the one of their client.
   #[must_use]
   pub(crate) fn proxy(mut self, proxy: Proxy) -> Self {
     self.proxy = proxy;
@@ -455,7 +459,7 @@ impl Download {
     };
     let retries = retries.stderr(job.log_output());
     retries.run(token, || job.attempt(token)).await.map_err(|err| match err {
-      retry::Error::Canceled { .. } => Error::Canceled,
+      retry::Error::Canceled { last } => Error::Canceled { last: last.map(Box::new) },
       retry::Error::Failed(err) => err,
       retry::Error::Invalid(what) => Error::Invalid(format!("backoff: {what}")),
     })
@@ -628,7 +632,7 @@ impl Job {
     let stale = self.remove_stale_part();
     let mut progress = Progress::new()
       .name(self.name.clone())
-      .disabled(self.no_progress)
+      .no_progress(self.no_progress)
       .stderr(self.stderr.output());
     if let Some(on) = self.ci_mode {
       progress = progress.ci_mode(on);
@@ -644,7 +648,9 @@ impl Job {
     // final bar line, which writes to the caller's stderr, may each cancel it, and a
     // canceled token ends the run whatever failed the attempt, at any retry budget.
     let result = match result {
-      Err(_) if token.is_cancelled() => Err(Halt { err: Error::Canceled, stop: true }),
+      Err(_) if token.is_cancelled() => {
+        Err(Halt { err: Error::Canceled { last: None }, stop: true })
+      }
       result => result,
     };
     result
@@ -807,7 +813,7 @@ impl Job {
       .map_err(|err| io_error("set mode of partial file", &self.part, err))?;
     if token.is_cancelled() {
       let _ = std::fs::set_permissions(&self.part, Permissions::from_mode(PART_MODE));
-      return Err(Halt { err: Error::Canceled, stop: true });
+      return Err(Halt { err: Error::Canceled { last: None }, stop: true });
     }
     if let Err(err) = std::fs::rename(&self.part, &self.dest) {
       let _ = std::fs::set_permissions(&self.part, Permissions::from_mode(PART_MODE));
@@ -939,12 +945,6 @@ pub(crate) async fn sha256_file(path: &Path) -> io::Result<String> {
     }
     hasher.update(&buf[..read]);
   }
-}
-
-/// Tells whether `path` exists and is not a directory.
-#[allow(dead_code, reason = "used by task 120")]
-pub(crate) async fn file_exists(path: &Path) -> bool {
-  tokio::fs::metadata(path).await.is_ok_and(|meta| !meta.is_dir())
 }
 
 #[cfg(test)]

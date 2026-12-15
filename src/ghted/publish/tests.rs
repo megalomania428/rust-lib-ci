@@ -5,7 +5,7 @@ use super::{
   UploadAsset, file_stream, regular, sized, update,
 };
 use crate::Output;
-use crate::exec::SharedOutput;
+use crate::SharedOutput;
 use crate::exec::tests::PATIENCE;
 use crate::ghted::tests::{Sequence, Step, fast, now, raw_server, test_client};
 use crate::ghted::{Client, Error, Release};

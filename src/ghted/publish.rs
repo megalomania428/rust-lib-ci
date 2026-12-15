@@ -50,7 +50,7 @@ use super::{
   Asset, Attempt, BodyFactory, Call, Client, Error, FromJson, Payload, Release, Result,
   Session, Tag, valid_segment,
 };
-use crate::exec::SharedOutput;
+use crate::SharedOutput;
 use crate::net;
 use crate::progress::{self, Bar, Progress};
 use bytes::Bytes;
@@ -391,7 +391,7 @@ impl Upload {
       .name(self.label.clone())
       .total(self.size)
       .reverse(true)
-      .disabled(self.no_progress)
+      .no_progress(self.no_progress)
       .stderr(self.stderr.output());
     let bar = (self.bars)(progress, &self.token);
     let failed = Arc::clone(&self.failed);

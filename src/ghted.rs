@@ -34,7 +34,7 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::Output;
-use crate::exec::SharedOutput;
+use crate::SharedOutput;
 use crate::net::{self, StallBody};
 use crate::retry::{self, Backoff, Failure, Retry};
 
@@ -50,8 +50,6 @@ pub const DEFAULT_UPLOAD_URL: &str = "https://uploads.github.com";
 
 pub(crate) const ACCEPT_JSON: &str = "application/vnd.github+json";
 pub(crate) const API_VERSION: &str = "2022-11-28";
-/// Upper bound of an error body kept in `Error::Api::message`, as in Go.
-pub(crate) const ERROR_BODY_LIMIT: usize = 8192;
 
 /// Errors of the GitHub client.
 #[derive(Debug, thiserror::Error)]
@@ -242,13 +240,14 @@ impl Client {
   }
 }
 
-#[allow(dead_code, reason = "used by tasks 110 and 120")]
 impl Client {
+  #[cfg(test)]
   pub(crate) fn timeouts(mut self, timeouts: net::Timeouts) -> Self {
     self.timeouts = timeouts;
     self
   }
 
+  #[cfg(test)]
   pub(crate) fn proxy(mut self, proxy: net::Proxy) -> Self {
     self.proxy = proxy;
     self
@@ -256,6 +255,7 @@ impl Client {
 
   /// Replaces the clock of `Retry-After` dates: virtual time of tokio does not move
   /// `SystemTime`.
+  #[cfg(test)]
   pub(crate) fn clock(
     mut self,
     now: impl Fn() -> SystemTime + Send + Sync + 'static,
@@ -503,7 +503,6 @@ impl Call {
 }
 
 /// Body of a [`Call`].
-#[allow(dead_code, reason = "used by tasks 110 and 120")]
 pub(crate) enum Payload {
   Empty,
   Json(Value),
@@ -537,7 +536,6 @@ pub(crate) struct Reply {
 }
 
 /// Which release to find.
-#[allow(dead_code, reason = "used by tasks 110 and 120")]
 pub(crate) enum Tag<'a> {
   Latest,
   Name(&'a str),
@@ -575,7 +573,6 @@ fn failure(error: Error, retry: bool) -> Failure<Error> {
   }
 }
 
-#[allow(dead_code, reason = "used by tasks 110 and 120")]
 impl Session<'_> {
   /// Returns `/repos/<owner>/<name>/<segments>` below the API base; every segment is
   /// escaped on its own. The caller checks every segment with [`valid_segment`] first:
@@ -769,7 +766,7 @@ impl Session<'_> {
     let code = response.status().as_u16();
     let headers = response.headers().clone();
     let body = StallBody::new(response, &self.client.timeouts);
-    let message = match error_message(token, body).await {
+    let message = match net::error_message(token, body).await {
       Ok(message) => message,
       Err(error) => return failure(from_net(error), !once),
     };
@@ -794,40 +791,8 @@ fn repo_path(base: &Url, owner: &str, name: &str, segments: &[&str]) -> Url {
   url
 }
 
-/// Reads at most [`ERROR_BODY_LIMIT`] bytes of an error body.
-async fn error_message(
-  token: &CancellationToken,
-  mut body: StallBody,
-) -> net::Result<String> {
-  let mut bytes = Vec::new();
-  while bytes.len() < ERROR_BODY_LIMIT {
-    let Some(chunk) = body.chunk(token).await? else {
-      break;
-    };
-    let room = ERROR_BODY_LIMIT - bytes.len();
-    bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
-  }
-  Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
-}
-
 fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
   headers.get(name).and_then(|value| value.to_str().ok()).map(str::trim)
-}
-
-/// Parses ASCII digits as seconds; a number too big for `u64` is [`Duration::MAX`].
-fn seconds(text: &str) -> Option<Duration> {
-  if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-    return None;
-  }
-  Some(text.parse().map_or(Duration::MAX, Duration::from_secs))
-}
-
-fn retry_after(text: &str, now: SystemTime) -> Option<Duration> {
-  seconds(text).or_else(|| {
-    httpdate::parse_http_date(text)
-      .ok()
-      .map(|date| date.duration_since(now).unwrap_or(Duration::ZERO))
-  })
 }
 
 /// Tells how long to wait, `None` when the headers set no limit.
@@ -835,14 +800,15 @@ fn retry_after(text: &str, now: SystemTime) -> Option<Duration> {
 /// A readable `Retry-After` wins; else `X-RateLimit-Remaining: 0` limits, and a missing
 /// or unreadable `X-RateLimit-Reset` adds no pause.
 fn rate_limit(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
-  let after = header_text(headers, "retry-after").and_then(|text| retry_after(text, now));
+  let after =
+    header_text(headers, "retry-after").and_then(|text| net::retry_after(text, now));
   if after.is_some() {
     return after;
   }
   if header_text(headers, "x-ratelimit-remaining") != Some("0") {
     return None;
   }
-  let wait = header_text(headers, "x-ratelimit-reset").and_then(seconds).map_or(
+  let wait = header_text(headers, "x-ratelimit-reset").and_then(net::seconds).map_or(
     Duration::ZERO,
     |since_epoch| {
       UNIX_EPOCH.checked_add(since_epoch).map_or(Duration::MAX, |reset| {

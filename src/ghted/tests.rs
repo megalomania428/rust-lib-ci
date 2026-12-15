@@ -29,12 +29,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
   ACCEPT_JSON, API_VERSION, Asset, Attempt, Call, Client, DEFAULT_API_URL,
-  DEFAULT_UPLOAD_URL, ERROR_BODY_LIMIT, Error, FromJson, Payload, Release, Reply, Result,
-  Tag, next_link, rate_limit, valid_segment,
+  DEFAULT_UPLOAD_URL, Error, FromJson, Payload, Release, Reply, Result, Tag, next_link,
+  rate_limit, valid_segment,
 };
 use crate::exec::tests::{PATIENCE, eventually};
 use crate::net::tests::{Reply as Response, Server, slow, text};
-use crate::net::{self, Proxy, Timeouts};
+use crate::net::{self, ERROR_BODY_LIMIT, Proxy, Timeouts};
 use crate::retry::Backoff;
 use crate::tests::SharedBuf;
 use crate::{Output, retry};

@@ -34,8 +34,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
   AGENT, Download, Error, LONGEST, OpenPart, PartFile, SetMode, Watchdog, base64,
-  content_range_total, file_exists, open_part, part_path, partial_size, range_end,
-  resolve_total, sha256_file, unsatisfied_size, window_end,
+  content_range_total, open_part, part_path, partial_size, range_end, resolve_total,
+  sha256_file, unsatisfied_size, window_end,
 };
 use crate::Output;
 use crate::net::Proxy;
@@ -505,7 +505,7 @@ async fn canceled_during_the_attempt() {
   let download =
     download(&server.url("/"), &dest).ci_mode(false).stall_timeout(Duration::ZERO);
   let err = download.run(&token).await.expect_err("download fails");
-  assert!(matches!(err, Error::Canceled), "{err:?}");
+  assert!(matches!(err, Error::Canceled { .. }), "{err:?}");
   assert_eq!(err.to_string(), "canceled");
   assert!(!dest.exists());
 }
@@ -548,7 +548,7 @@ async fn canceled_while_waiting_for_headers() {
   });
   let download = download(&server.url("/"), &dest).backoff(once());
   let err = download.run(&token).await.expect_err("download fails");
-  assert!(matches!(err, Error::Canceled), "{err:?}");
+  assert!(matches!(err, Error::Canceled { .. }), "{err:?}");
 }
 
 // Go: Test_downloadOnceBadURL, Test_downloadWithRetry "empty url errors", TestFetchURL
@@ -668,7 +668,7 @@ async fn parent_canceled_during_copy() {
   });
   let download = download(&server.url("/"), &dest).no_progress(true);
   let err = download.run(&token).await.expect_err("download fails");
-  assert!(matches!(err, Error::Canceled), "{err:?}");
+  assert!(matches!(err, Error::Canceled { .. }), "{err:?}");
 }
 
 /// Writer that cancels the token on its first write.
@@ -700,7 +700,7 @@ async fn canceled_during_a_failing_attempt() {
       .backoff(once())
       .stderr(Output::writer(CancelOnWrite(token.clone())));
     let err = download.run(&token).await.expect_err("download fails");
-    assert!(matches!(err, Error::Canceled), "{status}: {err:?}");
+    assert!(matches!(err, Error::Canceled { .. }), "{status}: {err:?}");
     assert!(!dest.exists());
   }
 }
@@ -739,8 +739,26 @@ async fn canceled_by_the_final_bar_line_of_a_digest_mismatch() {
     .backoff(once())
     .stderr(Output::writer(CancelOnText(token.clone(), "20B/20B")));
   let err = download.run(&token).await.expect_err("download fails");
-  assert!(matches!(err, Error::Canceled), "{err:?}");
+  assert!(matches!(err, Error::Canceled { .. }), "{err:?}");
   assert!(token.is_cancelled());
+  assert!(!dest.exists());
+}
+
+// A token canceled in the pause between attempts keeps the failure that was going to be
+// retried.
+#[tokio::test]
+async fn canceled_in_the_pause_keeps_the_last_failure() {
+  let server = Server::start(|_| async { text(500, "") }.boxed()).await;
+  let (_dir, dest) = workspace();
+  let token = CancellationToken::new();
+  let download = download(&server.url("/"), &dest)
+    .backoff(quick())
+    .stderr(Output::writer(CancelOnText(token.clone(), "download failed")));
+  let err = download.run(&token).await.expect_err("download fails");
+  let Error::Canceled { last: Some(last) } = &err else {
+    panic!("want the last failure: {err:?}");
+  };
+  assert!(matches!(**last, Error::Status { .. }), "{last:?}");
   assert!(!dest.exists());
 }
 
@@ -882,7 +900,7 @@ async fn already_canceled_token_makes_no_request() {
   let token = CancellationToken::new();
   token.cancel();
   let err = download(&server.url("/"), &dest).ci_mode(false).run(&token).await;
-  assert!(matches!(err, Err(Error::Canceled)), "{err:?}");
+  assert!(matches!(err, Err(Error::Canceled { .. })), "{err:?}");
   assert_eq!(server.accepted(), 0);
 }
 
@@ -926,7 +944,7 @@ async fn noop_watchdog_cleans_forced_terminal_alarm() {
       set_mode: Arc::new(|path, mode| std::fs::set_permissions(path, mode)),
     };
     crate::progress::tests::with_test_stderr(out.clone(), async {
-      let bar = Progress::new().disabled(true).start(&CancellationToken::new());
+      let bar = Progress::new().no_progress(true).start(&CancellationToken::new());
       let mut watch = job.watchdog(&bar);
       sleep(Duration::from_millis(170)).await;
       assert!(matches!(watch.judge(), Err(Error::Stalled { .. })));
@@ -1200,27 +1218,6 @@ async fn sha256_file_cases() {
   sha256_file(dir.path()).await.expect_err("unreadable source surfaces io error");
 }
 
-// Go: Test_fileExists.
-#[tokio::test]
-async fn file_exists_cases() {
-  let dir = TempDir::new().expect("temporary directory");
-  let executable = dir.path().join("tool");
-  std::fs::write(&executable, "x").expect("file writes");
-  std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
-    .expect("mode is set");
-  let plain = dir.path().join("plain");
-  std::fs::write(&plain, "x").expect("file writes");
-  let cases = [
-    ("executable file returns true", executable, true),
-    ("non-executable file returns true", plain, true),
-    ("directory returns false", dir.path().to_owned(), false),
-    ("missing path returns false", dir.path().join("missing"), false),
-  ];
-  for (name, path, want) in cases {
-    assert_eq!(file_exists(&path).await, want, "{name}");
-  }
-}
-
 // Go: Test_downloadOnce_ciProgress.
 #[tokio::test]
 async fn ci_progress_with_known_size() {
@@ -1378,7 +1375,7 @@ async fn stale_partial_survives_a_run_that_never_starts() {
   let token = CancellationToken::new();
   token.cancel();
   let err = download(&server.url("/"), &dest).run(&token).await;
-  assert!(matches!(err, Err(Error::Canceled)), "{err:?}");
+  assert!(matches!(err, Err(Error::Canceled { .. })), "{err:?}");
   assert_eq!(std::fs::read(part_of(&dest)).expect("part reads"), b"XXXXXXXXXX");
   assert_eq!(server.accepted(), 0);
 }
@@ -1640,7 +1637,7 @@ async fn cancel_before_the_replacement_keeps_the_partial() {
     ..download(&server.url("/"), &dest).mode(0o640)
   };
   let err = download.run(&token).await.expect_err("download fails");
-  assert!(matches!(err, Error::Canceled), "{err:?}");
+  assert!(matches!(err, Error::Canceled { .. }), "{err:?}");
   assert!(!dest.exists());
   assert_eq!(std::fs::read(part_of(&dest)).expect("part reads"), BODY);
   assert_eq!(mode_of(&part_of(&dest)), 0o600);
@@ -1752,7 +1749,7 @@ async fn cancel_during_the_mode_change_keeps_the_partial() {
   });
   let download = Download { set_mode, ..download(&server.url("/"), &dest).mode(0o640) };
   let err = download.run(&token).await.expect_err("download fails");
-  assert!(matches!(err, Error::Canceled), "{err:?}");
+  assert!(matches!(err, Error::Canceled { .. }), "{err:?}");
   assert!(!dest.exists());
   assert_eq!(std::fs::read(part_of(&dest)).expect("part reads"), BODY);
   assert_eq!(mode_of(&part_of(&dest)), 0o600);

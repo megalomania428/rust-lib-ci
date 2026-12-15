@@ -15,7 +15,7 @@
 //! problem of the secret itself end the read at once, also when their body breaks or
 //! hangs. Each attempt, with its body, is limited by the timeout of the client.
 
-// cspell:ignore reqwest httpdate
+// cspell:ignore reqwest
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -27,7 +27,7 @@ use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::Output;
-use crate::exec::SharedOutput;
+use crate::SharedOutput;
 use crate::ghted::valid_segment;
 use crate::net::{self, StallBody};
 use crate::retry::{self, Backoff, Failure, Retry};
@@ -40,9 +40,6 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Longest attempt that is still a point in time; a longer timeout means no limit.
 const LONGEST_ATTEMPT: Duration = Duration::from_hours(100 * 365 * 24);
-
-/// Upper bound of an error body kept in [`Error::Api`].
-const ERROR_BODY_LIMIT: usize = 8192;
 
 /// Errors of the Vault client.
 #[derive(Debug, thiserror::Error)]
@@ -377,7 +374,7 @@ impl Client {
       .map(|text| text.trim().to_owned());
     let retried = matches!(status, 408 | 429 | 500..=599);
     let body = StallBody::new(response, &self.timeouts);
-    let error = match timeout_at(deadline, error_message(token, body)).await {
+    let error = match timeout_at(deadline, net::error_message(token, body)).await {
       Ok(Ok(message)) => Error::Api { status, secret: secret.secret(), message },
       Ok(Err(error)) => from_net(error),
       Err(_) => self.expired(),
@@ -388,7 +385,7 @@ impl Client {
     }
     // The clock is read after the body, so a slow body does not stretch the pause.
     let now = (self.clock)();
-    let pause = after.and_then(|text| retry_after(&text, now));
+    let pause = after.and_then(|text| net::retry_after(&text, now));
     Failure::Pause(error, pause.unwrap_or(Duration::ZERO))
   }
 
@@ -398,7 +395,7 @@ impl Client {
 }
 
 // jscpd:ignore-start
-#[allow(dead_code, reason = "used by the tests only")]
+#[cfg(test)]
 impl Client {
   pub(crate) fn timeouts(mut self, timeouts: net::Timeouts) -> Self {
     self.timeouts = timeouts;
@@ -497,33 +494,4 @@ fn value(json: &Value, secret: &SecretRef) -> Result<String> {
     Some(Value::String(text)) => Ok(text.clone()),
     Some(_) => Err(Error::NotString { secret: name, key }),
   }
-}
-
-// jscpd:ignore-start
-/// Reads at most [`ERROR_BODY_LIMIT`] bytes of an error body.
-async fn error_message(
-  token: &CancellationToken,
-  mut body: StallBody,
-) -> net::Result<String> {
-  let mut bytes = Vec::new();
-  while bytes.len() < ERROR_BODY_LIMIT {
-    let Some(chunk) = body.chunk(token).await? else {
-      break;
-    };
-    let room = ERROR_BODY_LIMIT - bytes.len();
-    bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
-  }
-  Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
-}
-// jscpd:ignore-end
-
-/// Parses `Retry-After`: ASCII digits as seconds, a number too big for `u64` being
-/// [`Duration::MAX`], or an HTTP date, a past one giving no pause.
-fn retry_after(text: &str, now: SystemTime) -> Option<Duration> {
-  if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
-    return Some(text.parse().map_or(Duration::MAX, Duration::from_secs));
-  }
-  httpdate::parse_http_date(text)
-    .ok()
-    .map(|date| date.duration_since(now).unwrap_or(Duration::ZERO))
 }

@@ -17,16 +17,14 @@ use reqwest::header::{self, HeaderMap, HeaderValue};
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 
-use super::{
-  Client, DEFAULT_TIMEOUT, ERROR_BODY_LIMIT, Error, SecretRef, base_url, retry_after,
-};
+use super::{Client, DEFAULT_TIMEOUT, Error, SecretRef, base_url};
 use crate::Output;
 use crate::exec::tests::{PATIENCE, eventually};
 use crate::ghted::tests::{
   announced_below, fast, no_retries, now, raw_server, raw_server_timed,
 };
 use crate::net::tests::{Reply, Server, hold_clock, refused_url, slow, text};
-use crate::net::{self, Proxy, Timeouts};
+use crate::net::{self, ERROR_BODY_LIMIT, Proxy, Timeouts};
 use crate::retry::Backoff;
 use crate::tests::SharedBuf;
 
@@ -437,18 +435,6 @@ async fn unusable_or_huge_retry_after_values_add_no_pause_or_end_the_budget() {
     assert!(matches!(err, Error::Api { status: 429, .. }), "{after}: {err:?}");
     assert_eq!(vault.seen().len(), 1, "{after}");
   }
-}
-
-#[test]
-fn retry_after_takes_seconds_or_a_date() {
-  let later = httpdate::fmt_http_date(now() + Duration::from_secs(90));
-  let earlier = httpdate::fmt_http_date(now() - Duration::from_secs(90));
-  assert_eq!(retry_after("12", now()), Some(Duration::from_secs(12)));
-  assert_eq!(retry_after("99999999999999999999999", now()), Some(Duration::MAX));
-  assert_eq!(retry_after(&later, now()), Some(Duration::from_secs(90)));
-  assert_eq!(retry_after(&earlier, now()), Some(Duration::ZERO));
-  assert_eq!(retry_after("", now()), None);
-  assert_eq!(retry_after("-5", now()), None);
 }
 
 #[tokio::test]

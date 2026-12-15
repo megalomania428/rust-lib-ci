@@ -47,7 +47,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::Output;
-use crate::exec::{self, Command, SharedOutput};
+use crate::SharedOutput;
+use crate::exec::{self, Command};
 use crate::ghted::Client;
 use crate::ghted::download::{self, Download};
 use crate::git;

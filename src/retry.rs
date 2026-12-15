@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::Output;
+use crate::{Output, SharedOutput};
 
 /// Default budget of all waits between attempts.
 pub const DEFAULT_MAX_RETRIES_TIME: Duration = Duration::from_secs(111);
@@ -171,7 +171,7 @@ impl Backoff {
 pub struct Retry {
   name: String,
   backoff: Backoff,
-  stderr: Mutex<Output>,
+  stderr: SharedOutput,
   hook: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
@@ -182,7 +182,7 @@ impl Retry {
     Self {
       name: name.into(),
       backoff: Backoff::default(),
-      stderr: Mutex::new(Output::Inherit),
+      stderr: SharedOutput::stderr(Output::Inherit),
       hook: Mutex::new(None),
     }
   }
@@ -197,7 +197,7 @@ impl Retry {
   /// Sets where the line about every retry goes; [`Output::Inherit`] otherwise.
   #[must_use]
   pub fn stderr(mut self, stderr: Output) -> Self {
-    self.stderr = Mutex::new(stderr);
+    self.stderr = SharedOutput::stderr(stderr);
     self
   }
 
@@ -291,8 +291,7 @@ impl Retry {
   }
 
   fn log(&self, line: &str) {
-    let mut stderr = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
-    crate::progress::log_line(&mut stderr, line);
+    self.stderr.log_line(line);
   }
 }
 

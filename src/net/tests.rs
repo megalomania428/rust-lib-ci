@@ -2,7 +2,7 @@
 //! decides the outcome, and the clock is held while the sockets are at work; tests that
 //! wait for the sockets themselves run in real time.
 
-// cspell:ignore reqwest hyper oneshot combinators Unsync unsync
+// cspell:ignore reqwest hyper oneshot combinators Unsync unsync httpdate
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -13,7 +13,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_util::FutureExt;
@@ -31,8 +31,8 @@ use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-  ApiClient, Body, Error, Proxy, Request, StallBody, Timeouts, api_client,
-  api_client_with, http_client, http_client_with, request_unsent, send,
+  ApiClient, Body, Error, Proxy, Request, StallBody, Timeouts, api_client_with,
+  http_client, http_client_with, request_unsent, retry_after, send,
 };
 use crate::exec::tests::PATIENCE;
 
@@ -339,13 +339,29 @@ fn clients_reject_zero_timeouts() {
     Err(Error::Invalid("zero connect timeout"))
   ));
   let zero = Timeouts { response_read: Duration::ZERO, ..timeouts() };
-  assert!(matches!(api_client(&zero), Err(Error::Invalid("zero timeout"))));
+  assert!(matches!(
+    api_client_with(&zero, Proxy::System),
+    Err(Error::Invalid("zero timeout"))
+  ));
 }
 
 #[test]
 fn clients_build_with_the_system_proxy() {
   http_client(Duration::from_secs(5)).expect("client builds");
-  api_client(&timeouts()).expect("client builds");
+  api_client_with(&timeouts(), Proxy::System).expect("client builds");
+}
+
+#[test]
+fn retry_after_takes_seconds_or_a_date() {
+  let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+  let later = httpdate::fmt_http_date(now + Duration::from_secs(90));
+  let earlier = httpdate::fmt_http_date(now - Duration::from_secs(90));
+  assert_eq!(retry_after("12", now), Some(Duration::from_secs(12)));
+  assert_eq!(retry_after("99999999999999999999999", now), Some(Duration::MAX));
+  assert_eq!(retry_after(&later, now), Some(Duration::from_secs(90)));
+  assert_eq!(retry_after(&earlier, now), Some(Duration::ZERO));
+  assert_eq!(retry_after("", now), None);
+  assert_eq!(retry_after("-5", now), None);
 }
 
 #[test]

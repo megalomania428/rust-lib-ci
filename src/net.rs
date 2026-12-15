@@ -23,7 +23,7 @@
 //! `send` returns the response without a watchdog: `StallBody` guards the response body
 //! against silence and against exceeding its overall read time.
 
-// cspell:ignore reqwest oneshot
+// cspell:ignore reqwest oneshot httpdate
 
 use std::error::Error as _;
 use std::io;
@@ -31,7 +31,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::{Bytes, BytesMut};
 use futures_util::stream::{self, BoxStream, Stream, StreamExt};
@@ -99,16 +99,12 @@ fn cause(err: &reqwest::Error) -> String {
 }
 
 /// Connect timeout of the HTTP clients of this crate.
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
 pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(11);
 /// Request write and response stall timeout of the HTTP clients of this crate.
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
 pub(crate) const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Overall read time of a response body.
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
 pub(crate) const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// Most redirects one request follows, as in Go and `reqwest`.
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
 const MAX_REDIRECTS: usize = 10;
 
 /// Builds a client with the connect timeout, over HTTP/1 only and without a pool of idle
@@ -137,7 +133,7 @@ pub(crate) enum Proxy {
   System,
   /// None: tests that talk to local servers must not depend on the environment of the
   /// machine, and changing the variables from a multi-threaded test is unsound.
-  #[allow(dead_code, reason = "built by the tests only")]
+  #[cfg(test)]
   Direct,
 }
 
@@ -159,12 +155,12 @@ fn builder(connect_timeout: Duration, proxy: Proxy) -> reqwest::ClientBuilder {
     .http1_only();
   match proxy {
     Proxy::System => builder,
+    #[cfg(test)]
     Proxy::Direct => builder.no_proxy(),
   }
 }
 
 /// Timeouts of the HTTP clients of this crate; tests shorten them.
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timeouts {
   /// Connect timeout of the client.
@@ -195,7 +191,6 @@ impl Default for Timeouts {
   }
 }
 
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
 impl Timeouts {
   fn check(&self) -> Result<()> {
     let all = [
@@ -214,23 +209,16 @@ impl Timeouts {
 
 /// Client for API requests sent with [`send`].
 ///
-/// Only [`api_client`] builds it, so [`send`] never gets a client that follows redirects
-/// by itself and hides a redirect from [`request_unsent`].
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
+/// Only [`api_client_with`] builds it, so [`send`] never gets a client that follows
+/// redirects by itself and hides a redirect from [`request_unsent`].
 #[derive(Clone)]
 pub(crate) struct ApiClient(reqwest::Client);
 
-/// Builds the client for API requests sent with [`send`].
+/// Builds the client for API requests sent with [`send`], with `proxy` as the source of
+/// the proxy.
 ///
 /// On top of [`http_client`] it drops a connection whose sent bytes stay unacknowledged
 /// for `request_write`, and it does not follow redirects, because [`send`] does.
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
-pub(crate) fn api_client(timeouts: &Timeouts) -> Result<ApiClient> {
-  api_client_with(timeouts, Proxy::System)
-}
-
-/// Like [`api_client`] with a choice of the proxy source.
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
 pub(crate) fn api_client_with(timeouts: &Timeouts, proxy: Proxy) -> Result<ApiClient> {
   timeouts.check()?;
   builder(timeouts.connect, proxy)
@@ -242,7 +230,6 @@ pub(crate) fn api_client_with(timeouts: &Timeouts, proxy: Proxy) -> Result<ApiCl
 }
 
 /// Request for [`send`]; its body is kept apart so that `send` sees when it ends.
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
 pub(crate) struct Request {
   pub(crate) method: Method,
   pub(crate) url: Url,
@@ -251,7 +238,6 @@ pub(crate) struct Request {
 }
 
 /// Body of a [`Request`].
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
 pub(crate) enum Body {
   /// No body. `POST`, `PUT` and `PATCH` go with `Content-Length: 0`, as in Go; other
   /// methods go without the header.
@@ -298,7 +284,6 @@ pub(crate) enum Body {
 /// With [`Body::Empty`], `POST`, `PUT` and `PATCH` go with `Content-Length: 0` and other
 /// methods without `Content-Length`, even if `headers` has one; this holds for every
 /// request of the chain.
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
 pub(crate) async fn send(
   token: &CancellationToken,
   client: &ApiClient,
@@ -367,13 +352,11 @@ pub(crate) async fn send_once(
 /// request already. `reqwest` finds a connect error anywhere in the chain of sources,
 /// also in one that a body stream returned for another request, so [`send`] marks every
 /// failure after the body started as [`Error::Sent`].
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
 pub(crate) fn request_unsent(err: &Error) -> bool {
   matches!(err, Error::Http(source) if source.is_connect())
 }
 
 /// Sends one request without following redirects.
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
 async fn exchange(
   token: &CancellationToken,
   client: &ApiClient,
@@ -434,7 +417,6 @@ async fn exchange(
 /// Puts the body stream into the request and returns the signal of its end, or `None`
 /// for an empty body with a known length. `touched` is set once the connection polls the
 /// body.
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
 fn attach(
   request: &mut reqwest::Request,
   stream: BoxStream<'static, io::Result<Bytes>>,
@@ -456,7 +438,6 @@ fn attach(
 }
 
 /// Returns where a redirect response points, if it is one with a usable `Location`.
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
 fn redirect_target(url: &Url, response: &reqwest::Response) -> Option<Url> {
   if !matches!(
     response.status(),
@@ -478,7 +459,6 @@ fn redirect_target(url: &Url, response: &reqwest::Response) -> Option<Url> {
 
 /// Request body stream that reports when its last byte is handed to the connection and
 /// whether the connection polled it at all.
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
 struct Signal {
   inner: BoxStream<'static, io::Result<Bytes>>,
   left: Option<u64>,
@@ -486,7 +466,6 @@ struct Signal {
   touched: Arc<AtomicBool>,
 }
 
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
 impl Signal {
   fn new(
     inner: BoxStream<'static, io::Result<Bytes>>,
@@ -549,7 +528,6 @@ enum Step {
 /// has already arrived. A timer that expired before the read was polled wins over a
 /// chunk that is ready; of two expired timers the earlier one gives the error (the read
 /// timeout on a tie), and cancellation is checked first.
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
 pub(crate) struct StallBody {
   response: reqwest::Response,
   stall: Duration,
@@ -557,7 +535,6 @@ pub(crate) struct StallBody {
   deadline: Pin<Box<Sleep>>,
 }
 
-#[allow(dead_code, reason = "used by the HTTP clients of tasks 060-110")]
 impl StallBody {
   /// Wraps the body of `response`; call it right after the headers arrive.
   pub(crate) fn new(response: reqwest::Response, timeouts: &Timeouts) -> Self {
@@ -611,6 +588,44 @@ impl StallBody {
     }
     Ok(body.freeze())
   }
+}
+
+/// Most bytes of an error body that [`error_message`] keeps, as in Go.
+pub(crate) const ERROR_BODY_LIMIT: usize = 8192;
+
+/// Reads at most [`ERROR_BODY_LIMIT`] bytes of an error body as trimmed text; bytes that
+/// are not UTF-8 become replacement characters.
+pub(crate) async fn error_message(
+  token: &CancellationToken,
+  mut body: StallBody,
+) -> Result<String> {
+  let mut bytes = Vec::new();
+  while bytes.len() < ERROR_BODY_LIMIT {
+    let Some(chunk) = body.chunk(token).await? else {
+      break;
+    };
+    let room = ERROR_BODY_LIMIT - bytes.len();
+    bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+  }
+  Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
+}
+
+/// Parses ASCII digits as seconds; a number too big for `u64` is [`Duration::MAX`].
+pub(crate) fn seconds(text: &str) -> Option<Duration> {
+  if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+    return None;
+  }
+  Some(text.parse().map_or(Duration::MAX, Duration::from_secs))
+}
+
+/// Parses `Retry-After`: seconds as [`seconds`] reads them or an HTTP date, a past one
+/// giving no pause.
+pub(crate) fn retry_after(text: &str, now: SystemTime) -> Option<Duration> {
+  seconds(text).or_else(|| {
+    httpdate::parse_http_date(text)
+      .ok()
+      .map(|date| date.duration_since(now).unwrap_or(Duration::ZERO))
+  })
 }
 
 #[cfg(test)]

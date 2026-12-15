@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
 use crate::Output;
-use crate::exec::{self, Command, SharedOutput};
+use crate::SharedOutput;
+use crate::exec::{self, Command};
 
 /// Function that makes a path absolute without resolving symbolic links.
 type Absolute = fn(&Path) -> io::Result<PathBuf>;

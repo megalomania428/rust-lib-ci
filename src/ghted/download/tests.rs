@@ -546,7 +546,7 @@ fn typed_failures_keep_the_original_source() {
   assert!(matches!(invalid, Error::Invalid(_)));
   for err in [
     Error::from(ghted::Error::Canceled { last: None }),
-    Error::from(fetch::Error::Canceled),
+    Error::from(fetch::Error::Canceled { last: None }),
   ] {
     assert!(matches!(err, Error::Canceled(Some(_))));
     assert!(err.source().is_some());

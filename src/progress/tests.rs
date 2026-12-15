@@ -334,7 +334,7 @@ fn progress_has_defaults_and_the_last_call_wins() {
     ),
     (
       "no progress bar",
-      |p| p.disabled(true),
+      |p| p.no_progress(true),
       Config { disabled: true, ..Config::defaults() },
     ),
     ("reverse", |p| p.reverse(true), Config { reverse: true, ..Config::defaults() }),
@@ -379,7 +379,7 @@ async fn bars_without_output_pass_data_through() {
   let buf = SharedBuf::default();
   let bars = [
     Progress::new().ci_mode(true).stderr(Output::writer(buf.clone())).elements(&[]),
-    Progress::new().stderr(Output::writer(buf.clone())).disabled(true).elements(&ALL),
+    Progress::new().stderr(Output::writer(buf.clone())).no_progress(true).elements(&ALL),
     Progress::new().ci_mode(true).stderr(Output::Null),
   ]
   .map(|progress| progress.start(&token));
@@ -2355,7 +2355,7 @@ async fn attached_bars_pick_the_renderer_by_the_same_rules() {
   let config = bytes("a").ci_mode(true).stderr(Output::writer(ci.clone()));
   attach(config, &screen, &token).add_bytes(1);
   assert!(matches!(
-    attach(bytes("a").disabled(true), &screen, &token).inner,
+    attach(bytes("a").no_progress(true), &screen, &token).inner,
     Inner::Noop
   ));
   let null = attach(bytes("a").stderr(Output::Null), &screen, &token);

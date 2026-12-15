@@ -10,8 +10,7 @@
 //! File system limits also apply to the temporary name `.<name>.part` used by `fetch`.
 // cspell:ignore ghted reqwest thiserror tokio octet hexdigit
 use super::{Asset, Client, Session, Tag};
-use crate::exec::SharedOutput;
-use crate::{Output, fetch, net};
+use crate::{Output, SharedOutput, fetch, net};
 use reqwest::Url;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -78,7 +77,7 @@ impl From<super::Error> for Error {
 impl From<fetch::Error> for Error {
   fn from(error: fetch::Error) -> Self {
     match error {
-      fetch::Error::Canceled => Self::Canceled(Some(Box::new(error))),
+      fetch::Error::Canceled { .. } => Self::Canceled(Some(Box::new(error))),
       fetch::Error::Timeout { .. } => Self::Timeout(Box::new(error)),
       fetch::Error::Stalled { .. } => Self::Stalled(Box::new(error)),
       fetch::Error::Invalid(_) => Self::Invalid(Box::new(error)),
