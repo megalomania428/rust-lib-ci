@@ -1,0 +1,50 @@
+# cspell:ignore reqwest rustix rustls rcgen thiserror httpdate
+[package]
+name = "rust-lib-ci"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+description = "CI/CD helpers for GitHub workflows, ported from go-lib-ci"
+publish = false
+
+[lib]
+name = "ci"
+
+[dependencies]
+bytes = "1.12.2"
+futures-util = "0.3.34"
+hex = "0.4.3"
+httpdate = "1.0.3"
+percent-encoding = "2.3.2"
+reqwest = { version = "0.13.5", features = ["json", "multipart", "stream"] }
+rustix = { version = "1.1.6", features = ["process", "termios"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+tokio-util = { version = "0.7.20", features = ["io"] }
+unicode-width = "0.2.3"
+uuid = { version = "1.29.3", features = ["v7"] }
+
+[dependencies.tokio]
+version = "1.54.2"
+features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"]
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1.22", features = ["server-auto", "tokio"] }
+rcgen = "0.14.12"
+tempfile = "3.27.0"
+tokio-rustls = "0.26.6"
+
+[dev-dependencies.tokio]
+version = "1.54.2"
+features = ["net", "rt-multi-thread", "test-util"]
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
