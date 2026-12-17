@@ -4,6 +4,11 @@
 //! Methods for releases live in [`publish`], asset downloads in [`download`]; both build
 //! on the request machinery here.
 //!
+//! Every operation needs a token unless [`Client::anonymous`] is on; then requests
+//! without a token carry no `Authorization`, so only public repositories are readable.
+//! A 404 of a release does not tell a missing release from a missing or unreadable
+//! repository; [`Client::check_repository`] tells them apart.
+//!
 //! A request is repeated on the schedule of [`retry::Backoff`]. `GET`, `PATCH` and
 //! `DELETE` repeat after network failures, a 408 and a 5xx; `POST` repeats only when the
 //! request never left the machine.
@@ -64,7 +69,9 @@ pub enum Error {
   #[error("invalid GitHub client setting: {0}")]
   Invalid(&'static str),
   /// GitHub answered with a failure status. `message` is the start of the response
-  /// body, at most 8 KiB before decoding as UTF-8 with replacement and trimming.
+  /// body, at most 8 KiB before decoding as UTF-8 with replacement and trimming; in the
+  /// error returned by [`Client::check_repository`] itself it is preceded by
+  /// `repository <owner>/<name>: `, but not in `last` of [`Error::Canceled`].
   #[error("GitHub API {status}: {message}")]
   Api {
     /// The HTTP status.
@@ -125,6 +132,7 @@ fn from_retry(error: retry::Error<Error>) -> Error {
 pub struct Client {
   repo: String,
   token: Option<String>,
+  anonymous: bool,
   api_url: String,
   upload_url: String,
   backoff: Backoff,
@@ -142,6 +150,7 @@ impl Client {
     Self {
       repo: repo.into(),
       token: None,
+      anonymous: false,
       api_url: DEFAULT_API_URL.to_owned(),
       upload_url: DEFAULT_UPLOAD_URL.to_owned(),
       backoff: Backoff::default(),
@@ -153,11 +162,22 @@ impl Client {
     }
   }
 
-  /// Sets the access token; it is trimmed and an empty one means no token.
+  /// Sets the access token; it is trimmed and goes as `Authorization: Bearer`.
+  ///
+  /// Without a token, or with one that is empty after trimming, every operation fails
+  /// with [`Error::Invalid`] before any request, unless [`Client::anonymous`] is on.
   #[must_use]
   pub fn token(mut self, token: impl Into<String>) -> Self {
     let token = token.into();
     self.token = Some(token.trim().to_owned()).filter(|token| !token.is_empty());
+    self
+  }
+
+  /// Allows working without a token: requests then carry no `Authorization`, so only
+  /// public repositories are readable. A set token is still sent.
+  #[must_use]
+  pub fn anonymous(mut self, on: bool) -> Self {
+    self.anonymous = on;
     self
   }
 
@@ -198,6 +218,28 @@ impl Client {
     self.stderr = SharedOutput::stderr(output);
     self
   }
+
+  /// Checks that the repository exists and is readable with the settings of the client:
+  /// `GET /repos/{owner}/{name}`, repeated by the rules of the module. The body of a
+  /// successful response is not read.
+  ///
+  /// # Errors
+  ///
+  /// [`Error::Invalid`] for invalid settings, checked before any request;
+  /// [`Error::Canceled`] when the token is canceled; otherwise the failure of the last
+  /// attempt. When that attempt gets an unsuccessful response, 404 and 403 included, and
+  /// reads the part of its body kept for the message, the failure is [`Error::Api`] with
+  /// the message starting with `repository <owner>/<name>: `.
+  pub async fn check_repository(&self, token: &CancellationToken) -> Result<()> {
+    let session = self.session()?;
+    let call = Call { read: false, ..Call::get(session.repo_url(&[])) };
+    session.send(token, call).await.map(drop).map_err(|error| match error {
+      Error::Api { status, message } => {
+        Error::Api { status, message: format!("repository {}: {message}", self.repo) }
+      }
+      error => error,
+    })
+  }
 }
 
 #[allow(dead_code, reason = "used by tasks 110 and 120")]
@@ -229,7 +271,11 @@ impl Client {
     let api = base_url(&self.api_url, "API URL must be an http or https base URL")?;
     let upload =
       base_url(&self.upload_url, "upload URL must be an http or https base URL")?;
-    let auth = self.token.as_deref().map(bearer).transpose()?;
+    let auth = match self.token.as_deref() {
+      Some(token) => Some(bearer(token)?),
+      None if self.anonymous => None,
+      None => return Err(Error::Invalid("token is empty and anonymous mode is off")),
+    };
     let http = net::api_client_with(&self.timeouts, self.proxy).map_err(from_net)?;
     Ok(Session { client: self, owner, name, api, upload, auth, http })
   }
@@ -308,6 +354,8 @@ pub struct Release {
   pub body: String,
   /// Whether the release is a draft.
   pub draft: bool,
+  /// Whether GitHub labels the release as not production-ready.
+  pub prerelease: bool,
   /// Page of the release on the web.
   pub html_url: String,
   /// Template of the upload address that GitHub gives; the client does not use it.
@@ -404,6 +452,7 @@ impl FromJson for Release {
       name: string(map, "release", "name")?,
       body: string(map, "release", "body")?,
       draft: boolean(map, "release", "draft")?,
+      prerelease: boolean(map, "release", "prerelease")?,
       html_url: string(map, "release", "html_url")?,
       upload_url: string(map, "release", "upload_url")?,
       assets: array(map, "release", "assets")?
