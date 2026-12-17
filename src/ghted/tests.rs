@@ -294,10 +294,11 @@ fn refused_url() -> (Url, TcpSocket) {
 // jscpd:ignore-end
 
 const LATEST: &str = "/repos/o/r/releases/latest";
+const NO_TOKEN: &str = "token is empty and anonymous mode is off";
 const OK_REPLY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
 const NO_REPLY: &[u8] = b"";
 const RELEASE: &str = r#"{"id":7,"tag_name":"v1","name":"One","body":"text","draft":true,
-"html_url":"https://h/r","upload_url":"https://u/{?name}","extra":[1],
+"prerelease":true,"html_url":"https://h/r","upload_url":"https://u/{?name}","extra":[1],
 "assets":[{"id":3,"name":"a.tgz","size":12,"browser_download_url":"https://h/a",
 "url":"https://api/a","digest":"sha256:ab","extra":1}]}"#;
 
@@ -332,13 +333,15 @@ fn client_has_documented_defaults() {
   let client = Client::new("o/r");
   assert_eq!(client.repo, "o/r");
   assert_eq!(client.token, None);
+  assert!(!client.anonymous);
   assert_eq!(client.api_url, DEFAULT_API_URL);
   assert_eq!(client.upload_url, DEFAULT_UPLOAD_URL);
   assert_eq!(client.backoff, Backoff::default());
   assert!(!client.no_progress);
   assert_eq!(client.timeouts.connect, Duration::from_secs(11));
   assert_eq!(client.proxy, Proxy::System);
-  assert!(client.session().is_ok());
+  let err = client.session().err().expect("a token is required");
+  assert!(matches!(err, Error::Invalid(NO_TOKEN)), "{err}");
 }
 
 #[test]
@@ -352,8 +355,12 @@ fn client_setters_overwrite_and_clean_values() {
     .upload_url("https://d/z//")
     .backoff(no_retries())
     .no_progress(true)
-    .no_progress(false);
+    .no_progress(false)
+    .anonymous(true)
+    .anonymous(false);
   assert_eq!(client.token.as_deref(), Some("second"));
+  assert!(!client.anonymous);
+  assert!(Client::new("o/r").anonymous(true).anonymous);
   assert_eq!(client.api_url, "https://b/y");
   assert_eq!(client.upload_url, "https://d/z");
   assert_eq!(client.backoff, no_retries());
@@ -374,7 +381,29 @@ fn session_rejects_invalid_repositories() {
     );
   }
   for repo in ["o/r", "a.b_c-d/E-9.x", "o/.hidden", "o/r..x"] {
-    assert!(Client::new(repo).session().is_ok(), "{repo}");
+    assert!(Client::new(repo).anonymous(true).session().is_ok(), "{repo}");
+  }
+}
+
+#[test]
+fn session_requires_a_token_unless_anonymous() {
+  let missing = [
+    ("repository only", Client::new("o/r")),
+    ("anonymous off", Client::new("o/r").anonymous(false)),
+    ("blank token", Client::new("o/r").token(" \t\n")),
+    ("anonymous turned off again", Client::new("o/r").anonymous(true).anonymous(false)),
+  ];
+  for (name, client) in missing {
+    let err = client.session().err().expect("a token is required");
+    assert!(matches!(err, Error::Invalid(NO_TOKEN)), "{name}: {err}");
+  }
+  let allowed = [
+    ("anonymous", Client::new("o/r").anonymous(true)),
+    ("anonymous with a blank token", Client::new("o/r").token("  ").anonymous(true)),
+    ("token", Client::new("o/r").token("t")),
+  ];
+  for (name, client) in allowed {
+    assert!(client.session().is_ok(), "{name}");
   }
 }
 
@@ -414,8 +443,10 @@ fn session_rejects_invalid_base_urls() {
     "http://h:8080/api", // DevSkim: ignore DS137138
   ];
   for url in accepted {
-    assert!(Client::new("o/r").api_url(url).session().is_ok(), "{url}");
-    assert!(Client::new("o/r").upload_url(url).session().is_ok(), "{url}");
+    let client = Client::new("o/r").anonymous(true);
+    assert!(client.api_url(url).session().is_ok(), "{url}");
+    let client = Client::new("o/r").anonymous(true);
+    assert!(client.upload_url(url).session().is_ok(), "{url}");
   }
 }
 
@@ -441,7 +472,8 @@ fn session_marks_the_token_sensitive() {
 #[test]
 fn session_reports_a_zero_timeout_as_an_http_error() {
   let timeouts = Timeouts { connect: Duration::ZERO, ..Timeouts::default() };
-  let err = Client::new("o/r").timeouts(timeouts).session().err().expect("zero timeout");
+  let client = Client::new("o/r").anonymous(true).timeouts(timeouts);
+  let err = client.session().err().expect("zero timeout");
   assert!(matches!(err, Error::Http(net::Error::Invalid("zero timeout"))), "{err}");
 }
 
@@ -520,7 +552,7 @@ fn headers_carry_the_api_conventions() {
     concat!("rust-lib-ci/", env!("CARGO_PKG_VERSION"))
   );
   assert_eq!(headers[header::AUTHORIZATION], "Bearer abc");
-  let client = Client::new("o/r");
+  let client = Client::new("o/r").anonymous(true);
   let session = client.session().expect("settings are valid");
   let headers = session.headers("application/octet-stream");
   assert_eq!(headers[header::ACCEPT], "application/octet-stream");
@@ -529,7 +561,10 @@ fn headers_carry_the_api_conventions() {
 
 #[test]
 fn repo_urls_escape_every_segment() {
-  let client = Client::new("o/r").api_url("https://h/api/v3/").upload_url("https://u");
+  let client = Client::new("o/r")
+    .anonymous(true)
+    .api_url("https://h/api/v3/")
+    .upload_url("https://u");
   let session = client.session().expect("settings are valid");
   let url = session.repo_url(&["releases", "tags", "v1/2 x?#%"]);
   assert_eq!(
@@ -555,13 +590,84 @@ async fn trailing_slashes_of_the_base_url_are_cut() {
 
 #[tokio::test(start_paused = true)]
 async fn token_is_trimmed_or_left_out() {
-  let tests = [("  t  ", Some("Bearer t")), ("   ", None)];
-  for (token, want) in tests {
+  let tests = [
+    ("  t  ", false, Some("Bearer t")),
+    ("   ", true, None),
+    ("  t  ", true, Some("Bearer t")),
+  ];
+  for (token, anonymous, want) in tests {
     let seq = Sequence::start(vec![Step::new("GET", LATEST, 200, "{}")]).await.auth(want);
-    let client = test_client(&seq.url("/")).token(token);
+    let client = test_client(&seq.url("/")).token(token).anonymous(anonymous);
     get(&client, seq.url(LATEST)).await.expect("request works");
     seq.check();
   }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_anonymous_client_sends_only_a_set_token() {
+  let tests = [("empty token", "", None), ("token", "secret", Some("Bearer secret"))];
+  for (name, token, want) in tests {
+    let seq = Sequence::start(vec![
+      Step::new("GET", "/repos/o/r", 200, "{}"),
+      Step::new("GET", "/repos/o/r/releases/tags/app-v1", 200, r#"{"id":1}"#),
+    ])
+    .await
+    .auth(want);
+    let client = test_client(&seq.url("/")).token(token).anonymous(true);
+    let cancel = CancellationToken::new();
+    client.check_repository(&cancel).await.expect(name);
+    let session = client.session().expect("settings are valid");
+    session.release(&cancel, Tag::Name("app-v1")).await.expect(name);
+    seq.check();
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn check_repository_reads_only_the_status() {
+  let tests = [
+    ("readable", 200, r#"{"full_name":"o/r"}"#),
+    ("not JSON", 200, "<html>"),
+    ("not found", 404, r#"{"message":"Not Found"}"#),
+    ("forbidden", 403, r#"{"message":"Forbidden"}"#),
+  ];
+  for (name, status, body) in tests {
+    let seq = Sequence::start(vec![Step::new("GET", "/repos/o/r", status, body)]).await;
+    let client = test_client(&seq.url("/")).backoff(fast());
+    let result = client.check_repository(&CancellationToken::new()).await;
+    if status == 200 {
+      assert!(result.is_ok(), "{name}: {result:?}");
+    } else {
+      let err = result.expect_err(name);
+      let Error::Api { status: code, message } = &err else {
+        panic!("{name}: {err}");
+      };
+      assert_eq!(*code, status, "{name}");
+      assert_eq!(*message, format!("repository o/r: {body}"), "{name}");
+      assert!(err.to_string().contains("o/r"), "{name}: {err}");
+    }
+    seq.check();
+  }
+  let truncated_ok: &'static [u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc";
+  let (url, connections) = raw_server(vec![truncated_ok]).await;
+  let client = test_client(&url).backoff(fast());
+  let result = client.check_repository(&CancellationToken::new()).await;
+  assert!(result.is_ok(), "truncated success body: {result:?}");
+  assert_eq!(connections.load(Ordering::SeqCst), 1, "truncated success body");
+}
+
+#[tokio::test(start_paused = true)]
+async fn check_repository_keeps_other_errors() {
+  let seq = Sequence::start(vec![]).await;
+  let cancel = CancellationToken::new();
+  let client = Client::new("o/r").api_url(seq.url("/").as_str());
+  let err = client.check_repository(&cancel).await.expect_err("no token");
+  assert!(matches!(err, Error::Invalid(NO_TOKEN)), "{err}");
+  seq.check();
+  assert_eq!(seq.calls(), 0);
+  let (refused, _held) = refused_url();
+  let client = test_client(&refused);
+  let err = client.check_repository(&cancel).await.expect_err("refused");
+  assert!(matches!(err, Error::Http(_)), "{err}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -570,6 +676,8 @@ async fn invalid_settings_send_nothing() {
   let url = seq.url("/");
   for client in [
     test_client(&url).token("a\nb"),
+    test_client(&url).token("   "),
+    Client::new("o/r").api_url(url.as_str()).anonymous(false),
     Client::new("o/r/x").api_url(url.as_str()),
     test_client(&url).upload_url("ftp://h"),
     test_client(&url).api_url("http:///api/v3"), // DevSkim: ignore DS137138
@@ -615,11 +723,42 @@ async fn release_latest_parses_every_field() {
     name: "One".to_owned(),
     body: "text".to_owned(),
     draft: true,
+    prerelease: true,
     html_url: "https://h/r".to_owned(),
     upload_url: "https://u/{?name}".to_owned(),
     assets: vec![asset],
   };
   assert_eq!(release, want);
+}
+
+#[tokio::test(start_paused = true)]
+async fn releases_and_asset_pages_carry_prerelease_and_digest() {
+  let assets = r#"[{"id":1,"digest":"sha256:abc"},{"id":2}]"#;
+  let first = format!(r#"{{"id":5,"prerelease":true,"assets":{assets}}}"#);
+  let second = r#"{"id":6}"#;
+  let seq = Sequence::start(vec![
+    Step::new("GET", "/repos/o/r/releases/tags/app-v1", 200, &first),
+    Step::new("GET", "/repos/o/r/releases/tags/app-v2", 200, second),
+    Step::new("GET", "/repos/o/r/releases/5/assets?per_page=100", 200, assets),
+  ])
+  .await;
+  let client = test_client(&seq.url("/"));
+  let session = client.session().expect("settings are valid");
+  let cancel = CancellationToken::new();
+  let release = session.release(&cancel, Tag::Name("app-v1")).await.expect("app-v1");
+  assert_eq!((release.id, release.prerelease, release.assets.len()), (5, true, 2));
+  assert_eq!(release.assets[0].digest, "sha256:abc");
+  assert_eq!(release.assets[1].digest, "");
+  let release = session.release(&cancel, Tag::Name("app-v2")).await.expect("app-v2");
+  assert_eq!((release.id, release.prerelease), (6, false));
+  assert_eq!(release.assets, Vec::<Asset>::new());
+  let mut url = session.repo_url(&["releases", "5", "assets"]);
+  url.query_pairs_mut().append_pair("per_page", "100");
+  let listed: Vec<Asset> = session.pages(&cancel, url).await.expect("assets");
+  assert_eq!(listed.len(), 2);
+  assert_eq!(listed[0].digest, "sha256:abc");
+  assert_eq!(listed[1].digest, "");
+  seq.check();
 }
 
 #[tokio::test(start_paused = true)]
@@ -738,7 +877,8 @@ fn asset_with(key: &str, value: Value) -> Value {
 
 fn release_with(key: &str, value: Value) -> Value {
   let mut release = json!({"id": 1, "tag_name": "t", "name": "n", "body": "b",
-    "draft": false, "html_url": "h", "upload_url": "u", "assets": []});
+    "draft": false, "prerelease": false, "html_url": "h", "upload_url": "u",
+    "assets": []});
   release[key] = value;
   release
 }
@@ -747,8 +887,17 @@ fn release_with(key: &str, value: Value) -> Value {
 fn json_absent_and_null_fields_are_empty() {
   let release = Release::from_json(&json!({})).expect("an empty object is a release");
   assert_eq!(release, Release::default());
-  let keys =
-    ["id", "tag_name", "name", "body", "draft", "html_url", "upload_url", "assets"];
+  let keys = [
+    "id",
+    "tag_name",
+    "name",
+    "body",
+    "draft",
+    "prerelease",
+    "html_url",
+    "upload_url",
+    "assets",
+  ];
   let nulls = keys.into_iter().map(|key| (key.to_owned(), Value::Null)).collect();
   let release = Release::from_json(&Value::Object(nulls)).expect("nulls are empty");
   assert_eq!(release, Release::default());
@@ -762,8 +911,17 @@ fn json_absent_and_null_fields_are_empty() {
 fn json_wrong_types_name_the_field() {
   let wrong = [json!("x"), json!(-1), json!(1.5), json!(true), json!([]), json!({})];
   let asset_keys = ["id", "name", "size", "browser_download_url", "url", "digest"];
-  let release_keys =
-    ["id", "tag_name", "name", "body", "draft", "html_url", "upload_url", "assets"];
+  let release_keys = [
+    "id",
+    "tag_name",
+    "name",
+    "body",
+    "draft",
+    "prerelease",
+    "html_url",
+    "upload_url",
+    "assets",
+  ];
   for key in asset_keys {
     for value in &wrong {
       let fits =
@@ -779,7 +937,7 @@ fn json_wrong_types_name_the_field() {
     for value in &wrong {
       let fits = match key {
         "id" => value.is_u64(),
-        "draft" => value.is_boolean(),
+        "draft" | "prerelease" => value.is_boolean(),
         "assets" => value.is_array(),
         _ => value.is_string(),
       };

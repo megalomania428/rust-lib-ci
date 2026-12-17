@@ -77,9 +77,8 @@ scripts/rust.sh cargo llvm-cov --locked --show-missing-lines
   code does.
 - The main Git branch is `master`.
 - No changes outside the task, even if formatting there looks wrong.
-- Words unknown to cspell in new file names go to `words` in
-  `.megalinter/configs/.cspell.json`; words in file content go to a `cspell:ignore`
-  comment in that file.
+- Words unknown to cspell in new file names go to `words` in `.megalinter/.cspell.json`;
+  words in file content go to a `cspell:ignore` comment in that file.
 
 ## API conventions
 
