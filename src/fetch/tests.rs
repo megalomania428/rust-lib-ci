@@ -1,4 +1,6 @@
-//! Tests of the fetch module against local servers; time is virtual.
+//! Tests of the fetch module against local servers. Tests that wait for the server run
+//! in real time; time is virtual only where a timer decides the outcome, and the clock
+//! is held only in the tests that call `hold_clock`.
 
 // cspell:ignore reqwest hyper unsync unrequested foob fooba
 
@@ -38,7 +40,7 @@ use super::{
 use crate::Output;
 use crate::exec::SharedOutput;
 use crate::net::Proxy;
-use crate::net::tests::{Reply, Server, slow, text};
+use crate::net::tests::{Reply, Server, hold_clock, slow, text};
 use crate::retry::Backoff;
 use crate::tests::SharedBuf;
 
@@ -176,6 +178,15 @@ fn download(url: &Url, dest: &Path) -> Download {
 /// Backoff without retries.
 fn once() -> Backoff {
   Backoff::new().max_retries_time(Duration::ZERO)
+}
+
+/// Backoff of milliseconds, for tests that retry against a local server.
+fn quick() -> Backoff {
+  Backoff::new()
+    .max_retries_time(Duration::from_secs(10))
+    .initial(Duration::from_millis(1))
+    .step(Duration::from_millis(1))
+    .cap(Duration::from_millis(1))
 }
 
 /// Runs a download that must succeed.
@@ -377,8 +388,9 @@ async fn logged_retry(name: Option<&str>) -> String {
     .await;
   let (_dir, dest) = workspace();
   let log = SharedBuf::default();
-  let mut download =
-    download(&server.url("/"), &dest).stderr(Output::writer(log.clone()));
+  let mut download = download(&server.url("/"), &dest)
+    .backoff(quick())
+    .stderr(Output::writer(log.clone()));
   if let Some(name) = name {
     download = download.name(name);
   }
@@ -408,7 +420,7 @@ fn watchdog(window: Duration, limit: u64, log: &SharedBuf) -> Watchdog {
 
 // Go: Test_downloadWithRetry "downloads and verifies digest", Test_downloadOnce
 // "successful download writes file", TestFetchURL "downloads plain http url".
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn successful_downloads() {
   let cases: [(&str, Option<String>); 3] = [
     ("downloads and verifies digest", Some(digest(BODY))),
@@ -433,7 +445,7 @@ async fn successful_downloads() {
 
 // Go: Test_downloadOnce "non-200 status errors", TestFetchURL "download failure surfaces
 // error".
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failed_status_errors() {
   let cases = [
     ("non-200 status errors", 403, "  nope \n", "HTTP status 403 Forbidden: nope"),
@@ -450,7 +462,7 @@ async fn failed_status_errors() {
 }
 
 // Go: Test_downloadOnce "digest mismatch errors"; a fresh download is not retried.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn digest_mismatch_of_a_fresh_download_stops() {
   let seen = Seen::default();
   let server = serve(&seen, |_, headers| ranged(headers)).await;
@@ -465,7 +477,7 @@ async fn digest_mismatch_of_a_fresh_download_stops() {
 }
 
 // Go: Test_downloadOnce "open partial failure errors".
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn open_partial_failure_errors() {
   let server = Server::start(|_| async { text(200, "data") }.boxed()).await;
   let (dir, _) = workspace();
@@ -595,13 +607,11 @@ async fn invalid_settings_make_no_request() {
 }
 
 // Go: Test_downloadOnceCopyError.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn body_read_error() {
   let server = Server::start(|_| async { cut(BODY.len(), &BODY[..4]) }.boxed()).await;
   let (_dir, dest) = workspace();
-  // On the virtual clock the watchdog would end the window before the real close.
-  let download = download(&server.url("/"), &dest).stall_timeout(Duration::ZERO);
-  let err = fetch_err(download.backoff(once())).await;
+  let err = fetch_err(download(&server.url("/"), &dest).backoff(once())).await;
   assert!(matches!(err, Error::Http(_)), "{err:?}");
   assert!(!dest.exists());
   assert_eq!(std::fs::read(part_of(&dest)).expect("part reads"), &BODY[..4]);
@@ -635,7 +645,7 @@ async fn background_write_ends_before_the_retry() {
 }
 
 // Go: Test_downloadOnceRenameFailure.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn rename_failure() {
   let server = Server::start(|_| async { text(200, "data") }.boxed()).await;
   let (_dir, dest) = workspace();
@@ -677,7 +687,7 @@ impl io::Write for CancelOnWrite {
 
 // A token canceled while the attempt fails, here by the stall alarm, gives Canceled
 // even without retries left; the error status ends with no wait after the alarm.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn canceled_during_a_failing_attempt() {
   for status in [200, 500] {
     let server = Server::start(move |_| async move { hang(status, b"x") }.boxed()).await;
@@ -716,7 +726,7 @@ impl io::Write for CancelOnText {
 // file, which is retried otherwise, gives Canceled. The removal of the old part before
 // the request cannot cancel the token in a test, so the one decision at the end of the
 // attempt is what guarantees that path.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn canceled_by_the_final_bar_line_of_a_digest_mismatch() {
   let seen = Seen::default();
   let server = serve(&seen, |_, _| pausing()).await;
@@ -735,7 +745,7 @@ async fn canceled_by_the_final_bar_line_of_a_digest_mismatch() {
 }
 
 // Go: Test_downloadOnceTransferStalledShortCircuit.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn transfer_stalled() {
   let server = Server::start(|_| async { hang(200, b"x") }.boxed()).await;
   let (_dir, dest) = workspace();
@@ -754,7 +764,7 @@ async fn transfer_stalled() {
 
 // Go: TestFetchURL "default client and name fallback" and the name prefix of Test_retry;
 // an empty name is no name.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn default_name_labels_the_retry_log() {
   let want = concat!(
     "==> asset.bin: download failed: ",
@@ -767,7 +777,7 @@ async fn default_name_labels_the_retry_log() {
 }
 
 // The label set by name replaces the file name in the log lines.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn name_labels_the_retry_log() {
   let log = logged_retry(Some("tool")).await;
   assert!(log.contains("==> tool: download failed: "), "{log}");
@@ -776,7 +786,7 @@ async fn name_labels_the_retry_log() {
 
 // Go: TestFetchURL "custom headers are applied"; a Range of the caller never reaches the
 // server and the default User-Agent is added.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn custom_headers_are_applied() {
   let seen = Seen::default();
   let server = serve(&seen, |_, headers| ranged(headers)).await;
@@ -794,7 +804,7 @@ async fn custom_headers_are_applied() {
 }
 
 // The User-Agent of the caller wins over the default.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn user_agent_of_the_caller_wins() {
   let seen = Seen::default();
   let server = serve(&seen, |_, headers| ranged(headers)).await;
@@ -972,12 +982,17 @@ async fn watchdog_judges_a_body_that_is_always_ready() {
 }
 
 // A window too long to end turns the watchdog off instead of overflowing the clock.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn endless_stall_window_downloads() {
   let server = Server::start(|_| async { reply(200, &[], BODY) }.boxed()).await;
   let (_dir, dest) = workspace();
   fetch_ok(download(&server.url("/"), &dest).stall_timeout(Duration::MAX)).await;
   assert_eq!(std::fs::read(&dest).expect("file reads"), BODY);
+}
+
+// The watchdog of a window too long to end never fires.
+#[tokio::test(start_paused = true)]
+async fn endless_stall_window_never_fires() {
   let log = SharedBuf::default();
   let mut watchdog = watchdog(Duration::MAX, 1, &log);
   let mut body = response(stream::pending::<io::Result<Bytes>>());
@@ -988,7 +1003,7 @@ async fn endless_stall_window_downloads() {
 
 // A complete partial file published on 416 is opened and synced again first, since an
 // earlier sync of it may have failed.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn complete_partial_is_synced_before_416_publishes_it() {
   let cases = [(Fault::Open, "open partial file "), (Fault::Sync, "sync partial file ")];
   for (fault, want) in cases {
@@ -1066,7 +1081,7 @@ async fn file_exists_cases() {
 }
 
 // Go: Test_downloadOnce_ciProgress.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn ci_progress_with_known_size() {
   let server = Server::start(|_| async { reply(200, &[], BODY) }.boxed()).await;
   let (_dir, dest) = workspace();
@@ -1078,7 +1093,7 @@ async fn ci_progress_with_known_size() {
 }
 
 // Go: Test_downloadOnce_ciProgress_unknownTotal.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn ci_progress_with_unknown_size() {
   let server =
     Server::start(|_| async { slow(200, Some(5), Duration::from_millis(1)) }.boxed())
@@ -1092,7 +1107,7 @@ async fn ci_progress_with_unknown_size() {
 }
 
 // Go: Test_downloadResumesFromPartial; within one run no checksum is needed.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn resumes_from_partial() {
   let seen = Seen::default();
   let server =
@@ -1104,15 +1119,14 @@ async fn resumes_from_partial() {
     )
     .await;
   let (_dir, dest) = workspace();
-  // On the virtual clock the watchdog would end the window before the real close.
-  fetch_ok(download(&server.url("/"), &dest).stall_timeout(Duration::ZERO)).await;
+  fetch_ok(download(&server.url("/"), &dest).backoff(quick())).await;
   assert_eq!(std::fs::read(&dest).expect("file reads"), BODY);
   assert_eq!(seen.ranges(), [None, Some("bytes=10-".to_owned())]);
   assert!(!part_of(&dest).exists());
 }
 
 // Go: Test_downloadResetsPartialOn200.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn resets_partial_on_200() {
   let seen = Seen::default();
   let server = serve(&seen, |_, _| reply(200, &[], BODY)).await;
@@ -1124,7 +1138,7 @@ async fn resets_partial_on_200() {
 }
 
 // Go: Test_downloadNoResumeSingleAttempt.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn no_resume_single_attempt() {
   let seen = Seen::default();
   let server = serve(&seen, |_, headers| ranged(headers)).await;
@@ -1135,7 +1149,7 @@ async fn no_resume_single_attempt() {
 }
 
 // Go: Test_downloadDropsPartialOn416.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn drops_partial_on_416() {
   let server = Server::start(|_| async { text(416, "") }.boxed()).await;
   let (_dir, dest) = workspace();
@@ -1147,7 +1161,7 @@ async fn drops_partial_on_416() {
 }
 
 // A complete partial file left before the replacement is published on 416.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn complete_partial_is_published_on_416() {
   let seen = Seen::default();
   let server =
@@ -1160,7 +1174,7 @@ async fn complete_partial_is_published_on_416() {
 }
 
 // A 206 that does not continue the partial file drops it.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn mismatched_content_range_drops_the_partial() {
   let cases = [
     ("wrong start", Some("bytes 0-19/20"), "Some(\"bytes 0-19/20\")"),
@@ -1188,19 +1202,19 @@ async fn mismatched_content_range_drops_the_partial() {
 }
 
 // A mismatch after a resume starts over from the first byte.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn resumed_mismatch_starts_over() {
   let seen = Seen::default();
   let server = serve(&seen, |_, headers| ranged(headers)).await;
   let (_dir, dest) = workspace();
   std::fs::write(part_of(&dest), b"XXXXXXXXXX").expect("part writes");
-  fetch_ok(download(&server.url("/"), &dest).sha256(digest(BODY))).await;
+  fetch_ok(download(&server.url("/"), &dest).sha256(digest(BODY)).backoff(quick())).await;
   assert_eq!(std::fs::read(&dest).expect("file reads"), BODY);
   assert_eq!(seen.ranges(), [Some("bytes=10-".to_owned()), None]);
 }
 
 // Without a checksum a partial file of an earlier run is removed, not resumed.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn stale_partial_without_sha256_is_removed() {
   let seen = Seen::default();
   let server = serve(&seen, |_, headers| ranged(headers)).await;
@@ -1246,7 +1260,7 @@ async fn stale_partial_that_cannot_be_removed() {
 }
 
 // Go: Test_downloadResumeSeedsCIRenderer.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn resume_seeds_ci_renderer() {
   let seen = Seen::default();
   let server = serve(&seen, |_, _| pausing()).await;
@@ -1266,7 +1280,7 @@ async fn resume_seeds_ci_renderer() {
 }
 
 // The credentials of the URL go to the server as Basic authorization, decoded first.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn userinfo_becomes_basic_authorization() {
   let cases = [
     ("name and password", "agent7", Some("p4ss"), "agent7:p4ss"),
@@ -1290,7 +1304,7 @@ async fn userinfo_becomes_basic_authorization() {
 }
 
 // An Authorization of the caller is kept, and the credentials of the URL are dropped.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn authorization_of_the_caller_beats_userinfo() {
   let seen = Seen::default();
   let server = serve(&seen, |_, headers| ranged(headers)).await;
@@ -1306,7 +1320,7 @@ async fn authorization_of_the_caller_beats_userinfo() {
 }
 
 // A URL without credentials sends no Authorization.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn no_userinfo_sends_no_authorization() {
   let seen = Seen::default();
   let server = serve(&seen, |_, headers| ranged(headers)).await;
@@ -1441,7 +1455,7 @@ fn unsatisfied_size_cases() {
 }
 
 // Go: Test_downloadOnceDigestFileError.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn digest_file_error() {
   let server = Server::start(|_| async { reply(200, &[], BODY) }.boxed()).await;
   let (_dir, dest) = workspace();
@@ -1454,7 +1468,7 @@ async fn digest_file_error() {
 }
 
 // Go: Test_downloadOnceSyncError, Test_downloadOnceChmodError and a write failure.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn partial_file_failures() {
   let cases = [
     (Fault::Sync, "sync partial file "),
@@ -1475,7 +1489,7 @@ async fn partial_file_failures() {
 }
 
 // A token canceled after the body keeps the destination untouched.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn cancel_before_the_replacement_keeps_the_partial() {
   let server = Server::start(|_| async { reply(200, &[], BODY) }.boxed()).await;
   let (_dir, dest) = workspace();
@@ -1492,7 +1506,7 @@ async fn cancel_before_the_replacement_keeps_the_partial() {
 }
 
 // The final mode is set as given, and the partial file is private until then.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn modes_of_the_partial_and_final_file() {
   let server = Server::start(|_| async { reply(200, &[], BODY) }.boxed()).await;
   let (dir, dest) = workspace();
@@ -1513,7 +1527,7 @@ async fn modes_of_the_partial_and_final_file() {
 }
 
 // A link planted at the path of the partial file is replaced, not followed.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn link_at_the_partial_path_is_not_followed() {
   let seen = Seen::default();
   let server = serve(&seen, |_, headers| ranged(headers)).await;
@@ -1534,7 +1548,7 @@ async fn link_at_the_partial_path_is_not_followed() {
 }
 
 // A partial file that cannot be dropped fails the attempt instead of being resumed.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn partial_that_cannot_be_dropped() {
   let server = Server::start(|_| async { text(416, "") }.boxed()).await;
   let (dir, dest) = workspace();
@@ -1551,7 +1565,7 @@ async fn partial_that_cannot_be_dropped() {
 
 // A mismatch of a fresh download stops the retries only if the partial file is gone:
 // one that cannot be removed would be resumed, so the failure is retried.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn mismatch_with_a_partial_that_cannot_be_dropped_is_retried() {
   let seen = Seen::default();
   let server = serve(&seen, |_, _| reply(200, &[], BODY)).await;
@@ -1566,7 +1580,7 @@ async fn mismatch_with_a_partial_that_cannot_be_dropped_is_retried() {
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555))?;
     file
   });
-  let backoff = Backoff::new().max_retries_time(Duration::from_secs(5));
+  let backoff = quick().max_retries_time(Duration::from_millis(20));
   let download = Download {
     open_part: open,
     ..download(&server.url("/"), &dest).sha256("0".repeat(64)).backoff(backoff)
@@ -1582,7 +1596,7 @@ async fn mismatch_with_a_partial_that_cannot_be_dropped_is_retried() {
 
 // The token is judged after the mode of the partial file is changed and right before
 // the replacement.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn cancel_during_the_mode_change_keeps_the_partial() {
   let server = Server::start(|_| async { reply(200, &[], BODY) }.boxed()).await;
   let (_dir, dest) = workspace();
@@ -1644,7 +1658,7 @@ async fn redirect_failure_hides_the_userinfo() {
 
 // A 206 body that agrees with its own length but stops short of its range is not
 // published, and the next attempt resumes what came.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn short_206_body_is_resumed() {
   let seen = Seen::default();
   let server = serve(&seen, |index, headers| {
@@ -1660,6 +1674,7 @@ async fn short_206_body_is_resumed() {
   let log = SharedBuf::default();
   let download = download(&server.url("/"), &dest)
     .sha256(digest(BODY))
+    .backoff(quick())
     .stderr(Output::writer(log.clone()));
   fetch_ok(download).await;
   assert_eq!(std::fs::read(&dest).expect("file reads"), BODY);
@@ -1668,7 +1683,7 @@ async fn short_206_body_is_resumed() {
 }
 
 // A short 206 body without a checksum fails rather than publishing a cut file.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn short_206_body_is_not_published() {
   let server = Server::start(|_| {
     async { reply(206, &[("content-range", "bytes 0-19/20")], &BODY[..2]) }.boxed()
@@ -1681,7 +1696,7 @@ async fn short_206_body_is_not_published() {
 }
 
 // A full 206 to a request without Range is a fresh file, even over a planted link.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn unrequested_full_206_starts_a_fresh_file() {
   let server = Server::start(|_| {
     async { reply(206, &[("content-range", "bytes 0-19/20")], BODY) }.boxed()
@@ -1703,7 +1718,7 @@ async fn unrequested_full_206_starts_a_fresh_file() {
 
 // A partial file left with a mode without write access is made private and finished,
 // both by a resume and by a 416 for a complete one.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn read_only_partial_is_made_private() {
   let seen = Seen::default();
   let server = serve(&seen, |_, headers| ranged(headers)).await;
@@ -1724,7 +1739,7 @@ async fn read_only_partial_is_made_private() {
 }
 
 // A 206 the client did not ask for must still cover the whole file.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn short_unrequested_206_is_not_published() {
   let server = Server::start(|_| {
     async { reply(206, &[("content-range", "bytes 0-4/20")], &BODY[..5]) }.boxed()
@@ -1739,7 +1754,12 @@ async fn short_unrequested_206_is_not_published() {
 // Response headers that never come fail with the timeout of the connect setting.
 #[tokio::test(start_paused = true)]
 async fn response_header_timeout() {
-  let server = Server::start(|_| std::future::pending::<Reply>().boxed()).await;
+  let release = hold_clock();
+  let server = Server::start(move |_| {
+    let _ = release.send(());
+    std::future::pending::<Reply>().boxed()
+  })
+  .await;
   let (_dir, dest) = workspace();
   let download = download(&server.url("/"), &dest)
     .connect_timeout(Duration::from_secs(1))
@@ -1750,7 +1770,7 @@ async fn response_header_timeout() {
 }
 
 // The body of an error response is cut to 512 bytes, and a stalled one ends early.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn error_body_snippet() {
   let long = "a".repeat(600);
   let server = Server::start(move |_| {
@@ -1763,8 +1783,9 @@ async fn error_body_snippet() {
   let Error::Status { body, .. } = err else { panic!("status error: {err:?}") };
   assert_eq!(body, "a".repeat(512));
   let server = Server::start(|_| async { hang(500, b"oops") }.boxed()).await;
+  // The window leaves a loaded host room to hand over the snippet before it ends.
   let download = download(&server.url("/"), &dest)
-    .stall_timeout(Duration::from_millis(100))
+    .stall_timeout(Duration::from_secs(2))
     .backoff(once());
   let err = fetch_err(download).await;
   assert_eq!(err.to_string(), "HTTP status 500 Internal Server Error: oops");

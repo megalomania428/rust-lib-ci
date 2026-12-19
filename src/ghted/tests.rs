@@ -1,5 +1,6 @@
-//! Tests of the GitHub client core and the helpers that publishing and downloads reuse;
-//! time is virtual unless a test checks real I/O.
+//! Tests of the GitHub client core and the helpers that publishing and downloads reuse.
+//! Tests that send requests run in real time; time is virtual only in tests that stop
+//! before the first request.
 
 // cspell:ignore ghted httpdate octet ratelimit reqwest hyper Unsync unsync
 
@@ -38,7 +39,7 @@ use crate::{Output, retry};
 
 const NOW_SECS: u64 = 1_700_000_000;
 
-/// Backoff of virtual milliseconds with a budget of a second.
+/// Backoff of milliseconds with a budget of a second.
 pub(crate) fn fast() -> Backoff {
   Backoff::new()
     .max_retries_time(Duration::from_secs(1))
@@ -47,7 +48,7 @@ pub(crate) fn fast() -> Backoff {
     .cap(Duration::from_millis(1))
 }
 
-/// Backoff of a few virtual milliseconds, for tests that run the budget out.
+/// Backoff of a few milliseconds, for tests that run the budget out.
 fn short() -> Backoff {
   fast().max_retries_time(Duration::from_millis(5))
 }
@@ -116,6 +117,7 @@ impl Step {
 /// A request that reached [`Sequence`].
 #[derive(Clone)]
 pub(crate) struct Recorded {
+  pub(crate) at: Instant,
   pub(crate) method: String,
   pub(crate) target: String,
   pub(crate) headers: HeaderMap,
@@ -221,6 +223,7 @@ async fn handle(state: &Mutex<State>, request: hyper::Request<Incoming>) -> Resp
   }
   state.errors.extend(errors);
   state.requests.push(Recorded {
+    at: Instant::now(),
     method: parts.method.to_string(),
     target: target.to_owned(),
     headers: parts.headers.clone(),
@@ -245,14 +248,25 @@ fn http_url(addr: SocketAddr) -> Url {
 /// Local TCP server that answers each connection with the next raw reply, the last one
 /// repeating, and closes it; an empty reply gives no answer. Counts connections.
 pub(crate) async fn raw_server(replies: Vec<&'static [u8]>) -> (Url, Arc<AtomicUsize>) {
+  let (url, connections, _) = raw_server_timed(replies).await;
+  (url, connections)
+}
+
+/// Like [`raw_server`], and gives the moments the connections were accepted.
+pub(crate) async fn raw_server_timed(
+  replies: Vec<&'static [u8]>,
+) -> (Url, Arc<AtomicUsize>, Arc<Mutex<Vec<Instant>>>) {
   let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind a port");
   let addr = listener.local_addr().expect("local address of the listener");
   let url = http_url(addr);
   let connections = Arc::new(AtomicUsize::new(0));
   let counter = Arc::clone(&connections);
+  let moments = Arc::new(Mutex::new(Vec::new()));
+  let accepted = Arc::clone(&moments);
   tokio::spawn(async move {
     loop {
       let (mut stream, _) = listener.accept().await.expect("accept a connection");
+      accepted.lock().expect("moments lock").push(Instant::now());
       let at = counter.fetch_add(1, Ordering::SeqCst).min(replies.len() - 1);
       let mut request = Vec::new();
       let mut chunk = [0_u8; 4096];
@@ -280,7 +294,7 @@ pub(crate) async fn raw_server(replies: Vec<&'static [u8]>) -> (Url, Arc<AtomicU
       let _ = stream.shutdown().await;
     }
   });
-  (url, connections)
+  (url, connections, moments)
 }
 
 // jscpd:ignore-start
@@ -319,7 +333,7 @@ fn call_with(method: Method, url: Url, payload: Payload, read: bool) -> Call {
   Call { method, url, accept: ACCEPT_JSON, payload, read }
 }
 
-/// Spawns a task that cancels the token after `after` of virtual time.
+/// Spawns a task that cancels the token after `after`.
 fn cancel_after(token: &CancellationToken, after: Duration) {
   let token = token.clone();
   tokio::spawn(async move {
@@ -578,7 +592,7 @@ fn repo_urls_escape_every_segment() {
   assert_eq!(url.as_str(), "https://h/api/v3/repos/o/r/releases?per_page=100");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn trailing_slashes_of_the_base_url_are_cut() {
   let seq = Sequence::start(vec![Step::new("GET", "/api/repos/o/r/x", 200, "{}")]).await;
   let client = test_client(&seq.url("/api//"));
@@ -588,7 +602,7 @@ async fn trailing_slashes_of_the_base_url_are_cut() {
   seq.check();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn token_is_trimmed_or_left_out() {
   let tests = [
     ("  t  ", false, Some("Bearer t")),
@@ -603,7 +617,7 @@ async fn token_is_trimmed_or_left_out() {
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_anonymous_client_sends_only_a_set_token() {
   let tests = [("empty token", "", None), ("token", "secret", Some("Bearer secret"))];
   for (name, token, want) in tests {
@@ -622,7 +636,7 @@ async fn an_anonymous_client_sends_only_a_set_token() {
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn check_repository_reads_only_the_status() {
   let tests = [
     ("readable", 200, r#"{"full_name":"o/r"}"#),
@@ -655,7 +669,7 @@ async fn check_repository_reads_only_the_status() {
   assert_eq!(connections.load(Ordering::SeqCst), 1, "truncated success body");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn check_repository_keeps_other_errors() {
   let seq = Sequence::start(vec![]).await;
   let cancel = CancellationToken::new();
@@ -701,7 +715,7 @@ async fn an_invalid_backoff_fails_before_the_first_request() {
   seq.check();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn release_latest_parses_every_field() {
   let seq = Sequence::start(vec![Step::new("GET", LATEST, 200, RELEASE)]).await;
   let client = test_client(&seq.url("/"));
@@ -731,7 +745,7 @@ async fn release_latest_parses_every_field() {
   assert_eq!(release, want);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn releases_and_asset_pages_carry_prerelease_and_digest() {
   let assets = r#"[{"id":1,"digest":"sha256:abc"},{"id":2}]"#;
   let first = format!(r#"{{"id":5,"prerelease":true,"assets":{assets}}}"#);
@@ -761,7 +775,7 @@ async fn releases_and_asset_pages_carry_prerelease_and_digest() {
   seq.check();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn release_by_tag_escapes_the_tag() {
   let path = "/repos/o/r/releases/tags/v2";
   let seq = Sequence::start(vec![
@@ -813,7 +827,7 @@ fn a_path_segment_is_valid_without_dots_and_line_breaks() {
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn release_failures_follow_the_retry_rules() {
   let seq = Sequence::start(vec![Step::new("GET", LATEST, 404, "Not Found")]).await;
   let client = test_client(&seq.url("/")).backoff(fast());
@@ -832,10 +846,12 @@ async fn release_failures_follow_the_retry_rules() {
   assert!(
     matches!(&result, Err(Error::Api { status: 500, message }) if message == "boom")
   );
-  assert!(seq.calls() > 2 && start.elapsed() <= Duration::from_millis(5));
+  // Real time adds the requests to the 5 ms of pauses, so the bound only rules out a
+  // wait of the default backoff.
+  assert!(seq.calls() > 2 && start.elapsed() < Duration::from_secs(5));
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn release_bodies_that_are_not_releases_are_json_errors() {
   let tests = [
     ("broken", "{\"id\":", no_retries()),
@@ -852,7 +868,7 @@ async fn release_bodies_that_are_not_releases_are_json_errors() {
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_broken_json_of_a_get_is_repeated_until_the_budget_is_out() {
   let count = Arc::new(AtomicUsize::new(0));
   let seen = Arc::clone(&count);
@@ -962,7 +978,7 @@ fn json_value_is_taken_as_is() {
   assert_eq!(Value::from_json(&value).expect("any JSON"), value);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn statuses_decide_the_retries_of_a_get() {
   let limited = ("X-RateLimit-Remaining", "0");
   let tests = [
@@ -1000,7 +1016,7 @@ async fn statuses_decide_the_retries_of_a_get() {
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn the_error_message_is_cut_trimmed_and_decoded() {
   let long = format!("  {}", "x".repeat(ERROR_BODY_LIMIT + 2000));
   let multibyte = format!("{}é", "x".repeat(ERROR_BODY_LIMIT - 1));
@@ -1028,7 +1044,7 @@ async fn the_error_message_is_cut_trimmed_and_decoded() {
   assert_eq!(message, "\u{fffd}\u{fffd}!");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_dropped_connection_is_retried_by_a_get() {
   let (url, connections) = raw_server(vec![NO_REPLY, OK_REPLY]).await;
   let client = test_client(&url).backoff(fast());
@@ -1037,7 +1053,7 @@ async fn a_dropped_connection_is_retried_by_a_get() {
   assert_eq!(connections.load(Ordering::SeqCst), 2);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn transport_failures_without_retries_are_http_errors() {
   let (refused, _held) = refused_url();
   let client = test_client(&refused);
@@ -1064,18 +1080,18 @@ fn stalled(first: &'static str) -> Response {
     .expect("reply builds")
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn the_watchdog_retries_a_stalled_and_a_slow_body() {
   let tests = [
     (
       "stalled",
-      Timeouts { response_stall: Duration::from_millis(50), ..Timeouts::default() },
-      "response stalled for 50ms",
+      Timeouts { response_stall: Duration::from_secs(2), ..Timeouts::default() },
+      "response stalled for 2s",
     ),
     (
       "slow",
-      Timeouts { response_read: Duration::from_millis(100), ..Timeouts::default() },
-      "response read exceeded 100ms",
+      Timeouts { response_read: Duration::from_secs(2), ..Timeouts::default() },
+      "response read exceeded 2s",
     ),
   ];
   for (name, timeouts, want) in tests {
@@ -1108,7 +1124,7 @@ async fn the_watchdog_retries_a_stalled_and_a_slow_body() {
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn the_error_of_a_stalled_body_is_a_timeout_error() {
   let server = Server::start(|_| async { stalled("[") }.boxed()).await;
   let slow_read =
@@ -1125,7 +1141,7 @@ async fn the_error_of_a_stalled_body_is_a_timeout_error() {
   );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_call_that_does_not_read_gets_no_json() {
   let seq = Sequence::start(vec![
     Step::new("DELETE", "/repos/o/r/releases/assets/5", 204, ""),
@@ -1150,7 +1166,7 @@ async fn a_call_that_does_not_read_gets_no_json() {
   assert!(!requests[1].headers.contains_key(header::CONTENT_TYPE));
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn the_content_type_follows_the_payload() {
   let seq = Sequence::start(vec![
     Step::new("POST", "/repos/o/r/releases", 201, "{}"),
@@ -1194,7 +1210,7 @@ fn status_json(status: u16) -> Step {
   Step::new("POST", "/repos/o/r/x", status, "{}")
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_post_repeats_only_for_rate_limits() {
   let limited = ("X-RateLimit-Remaining", "0");
   let tests = [
@@ -1224,7 +1240,7 @@ async fn a_post_repeats_only_for_rate_limits() {
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_post_stops_when_the_server_may_have_got_it() {
   let bad_ok: &'static [u8] =
     b"HTTP/1.1 201 Created\r\nContent-Length: 6\r\n\r\n{\"id\":";
@@ -1252,11 +1268,12 @@ async fn a_post_stops_when_the_server_may_have_got_it() {
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_post_repeats_when_the_request_never_left() {
   let (refused, _held) = refused_url();
   let log = SharedBuf::default();
-  let client = test_client(&refused).backoff(fast()).stderr(Output::writer(log.clone()));
+  let backoff = fast().max_retries_time(Duration::from_millis(20));
+  let client = test_client(&refused).backoff(backoff).stderr(Output::writer(log.clone()));
   let call =
     call_with(Method::POST, refused.join("/x").expect("joins"), Payload::Empty, true);
   let start = Instant::now();
@@ -1266,8 +1283,8 @@ async fn a_post_repeats_when_the_request_never_left() {
   let text = log.text();
   let repeats = text.matches("==> GitHub POST failed").count();
   assert!(repeats > 2, "{repeats} repeats: {text}");
-  assert!(elapsed >= Duration::from_millis(500), "{elapsed:?}");
-  assert!(elapsed <= Duration::from_secs(1), "{elapsed:?}");
+  assert!(elapsed >= Duration::from_millis(20), "{elapsed:?}");
+  assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
 }
 
 type Finished = Arc<Mutex<Vec<String>>>;
@@ -1292,7 +1309,7 @@ fn counting_factory(calls: &Arc<AtomicUsize>, finished: &Finished) -> Payload {
   }))
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_stream_body_is_made_and_finished_for_every_attempt() {
   let seq = Sequence::start(vec![
     Step::new("POST", "/repos/o/r/x", 429, "slow down"),
@@ -1338,22 +1355,22 @@ async fn a_failing_body_factory_stops_without_a_request() {
   assert_eq!(seq.calls(), 0);
 }
 
-/// Sends `call` with a token that is canceled after 10 virtual milliseconds.
-async fn send_canceled(client: &Client, call: Call) -> Error {
-  let token = CancellationToken::new();
-  cancel_after(&token, Duration::from_millis(10));
-  let session = client.session().expect("settings are valid");
-  session.send(&token, call).await.err().expect("canceled")
-}
-
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn canceling_a_request_finishes_its_body_as_canceled() {
-  let server = Server::start(|_| std::future::pending::<Response>().boxed()).await;
+  let token = CancellationToken::new();
+  let canceler = token.clone();
+  // The request is canceled once it is in, and the server never answers it.
+  let server = Server::start(move |_| {
+    canceler.cancel();
+    std::future::pending::<Response>().boxed()
+  })
+  .await;
   let client = test_client(&server.url("/")).backoff(fast());
   let (calls, finished) = (Arc::new(AtomicUsize::new(0)), Finished::default());
   let url = server.url("/x");
   let call = call_with(Method::POST, url, counting_factory(&calls, &finished), true);
-  let err = send_canceled(&client, call).await;
+  let session = client.session().expect("settings are valid");
+  let err = session.send(&token, call).await.err().expect("canceled");
   assert!(matches!(err, Error::Canceled { last: None }), "{err}");
   assert_eq!(*finished.lock().expect("finished lock"), [err.to_string()]);
   assert_eq!(server.accepted(), 1);
@@ -1381,7 +1398,19 @@ fn hanging_factory(
   }))
 }
 
-#[tokio::test(start_paused = true)]
+/// Returns the error of a POST that the token cancels; panics when the POST succeeds.
+async fn canceled_post(
+  client: &Client,
+  seq: &Sequence,
+  token: &CancellationToken,
+  payload: Payload,
+) -> Error {
+  let call = call_with(Method::POST, seq.url("/repos/o/r/x"), payload, true);
+  let session = client.session().expect("settings are valid");
+  session.send(token, call).await.err().expect("canceled")
+}
+
+#[tokio::test]
 async fn canceling_the_body_factory_of_a_retry_gives_no_last_failure() {
   let limited = ("X-RateLimit-Remaining", "0");
   let tests = [("429", 429, None), ("403 with a limit", 403, Some(limited))];
@@ -1393,9 +1422,14 @@ async fn canceling_the_body_factory_of_a_retry_gives_no_last_failure() {
     let seq = Sequence::start(vec![first]).await;
     let client = test_client(&seq.url("/")).backoff(fast());
     let (calls, finished) = (Arc::new(AtomicUsize::new(0)), Finished::default());
-    let payload = hanging_factory(&calls, &finished, || std::future::pending().boxed());
-    let call = call_with(Method::POST, seq.url("/repos/o/r/x"), payload, true);
-    let err = send_canceled(&client, call).await;
+    let token = CancellationToken::new();
+    let canceler = token.clone();
+    // The retry asks for its body only after the failure is in, and gets none.
+    let payload = hanging_factory(&calls, &finished, move || {
+      canceler.cancel();
+      std::future::pending().boxed()
+    });
+    let err = canceled_post(&client, &seq, &token, payload).await;
     assert!(matches!(err, Error::Canceled { last: None }), "{name}: {err}");
     assert_eq!(calls.load(Ordering::SeqCst), 2, "{name}");
     assert_eq!(seq.calls(), 1, "{name}");
@@ -1405,7 +1439,7 @@ async fn canceling_the_body_factory_of_a_retry_gives_no_last_failure() {
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn canceling_in_the_middle_of_a_retry_attempt_gives_no_last_failure() {
   const ROUNDS: usize = 32;
   let steps =
@@ -1424,9 +1458,7 @@ async fn canceling_in_the_middle_of_a_retry_attempt_gives_no_last_failure() {
       })
       .boxed()
     });
-    let call = call_with(Method::POST, seq.url("/repos/o/r/x"), payload, true);
-    let session = client.session().expect("settings are valid");
-    let err = session.send(&token, call).await.err().expect("canceled");
+    let err = canceled_post(&client, &seq, &token, payload).await;
     assert!(matches!(err, Error::Canceled { last: None }), "round {round}: {err}");
     assert_eq!(calls.load(Ordering::SeqCst), 2, "round {round}");
     assert_eq!(seq.calls(), round + 1);
@@ -1436,13 +1468,15 @@ async fn canceling_in_the_middle_of_a_retry_attempt_gives_no_last_failure() {
   seq.check();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn canceling_the_read_of_a_get_body_gives_no_retry() {
   let server =
     Server::start(|_| async { slow(200, None, Duration::from_secs(1)) }.boxed()).await;
   let client = test_client(&server.url("/")).backoff(fast());
   let token = CancellationToken::new();
-  cancel_after(&token, Duration::from_millis(10));
+  // Two seconds leave a loaded host room to deliver the headers and start the read of
+  // the body; a cancellation in either phase must end the call without a retry.
+  cancel_after(&token, Duration::from_secs(2));
   let session = client.session().expect("settings are valid");
   let err = session.send(&token, Call::get(server.url(LATEST))).await.err();
   assert!(matches!(err, Some(Error::Canceled { last: None })), "{err:?}");
@@ -1546,27 +1580,29 @@ fn rate_limit_ignores_headers_that_are_not_text() {
   assert_eq!(rate_limit(&headers, now()), None);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_rate_limit_pause_is_waited_out_inside_the_budget() {
-  let date = httpdate::fmt_http_date(now() + Duration::from_secs(60));
+  let date = httpdate::fmt_http_date(now() + Duration::from_secs(3));
   let tests =
-    [("403", 403, "60".to_owned()), ("429", 429, "60".to_owned()), ("date", 429, date)];
+    [("403", 403, "3".to_owned()), ("429", 429, "3".to_owned()), ("date", 429, date)];
   for (name, status, after) in tests {
     let seq = Sequence::start(vec![
       Step::new("GET", LATEST, status, "wait").header("Retry-After", after),
       Step::new("GET", LATEST, 200, "{}"),
     ])
     .await;
-    let client = test_client(&seq.url("/")).backoff(Backoff::new());
-    let start = Instant::now();
+    let client = test_client(&seq.url("/")).backoff(fast().max_retries_time(secs(10)));
     get(&client, seq.url(LATEST)).await.expect("the second try works");
-    assert!(start.elapsed() >= Duration::from_secs(60), "{name}");
+    // The backoff waits a millisecond, so the gap of 3 s is the pause of the header.
+    let requests = seq.requests();
+    let gap = requests[1].at - requests[0].at;
+    assert!(gap >= secs(3), "{name}: {gap:?}");
     assert_eq!(seq.calls(), 2, "{name}");
     seq.check();
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_pause_beyond_the_budget_is_not_waited() {
   for (name, after) in [("an hour", "3600"), ("saturated", "99999999999999999999999")] {
     let seq = Sequence::start(vec![
@@ -1577,13 +1613,13 @@ async fn a_pause_beyond_the_budget_is_not_waited() {
     let start = Instant::now();
     let err = get(&client, seq.url(LATEST)).await.err().expect("the budget is out");
     assert!(matches!(err, Error::Api { status: 429, .. }), "{name}: {err}");
-    assert!(start.elapsed() < Duration::from_secs(1), "{name}");
+    assert!(start.elapsed() < Duration::from_secs(5), "{name}");
     assert_eq!(seq.calls(), 1, "{name}");
     seq.check();
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn canceling_a_pause_keeps_the_last_failure() {
   let seq = Sequence::start(vec![
     Step::new("GET", LATEST, 429, "wait").header("Retry-After", "60"),
@@ -1591,7 +1627,8 @@ async fn canceling_a_pause_keeps_the_last_failure() {
   .await;
   let client = test_client(&seq.url("/")).backoff(Backoff::new());
   let token = CancellationToken::new();
-  cancel_after(&token, Duration::from_secs(10));
+  // Long enough for the failure to come in, far shorter than the pause of a minute.
+  cancel_after(&token, Duration::from_secs(2));
   let session = client.session().expect("settings are valid");
   let err =
     session.send(&token, Call::get(seq.url(LATEST))).await.err().expect("canceled");
@@ -1603,22 +1640,37 @@ async fn canceling_a_pause_keeps_the_last_failure() {
   seq.check();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_pause_is_counted_from_the_end_of_the_error_body() {
-  let date = httpdate::fmt_http_date(now() + Duration::from_secs(10));
-  let reset = (NOW_SECS + 10).to_string();
+  // The error body takes 5 s. A pause given as a moment ends 7 s after the start, a
+  // pause of seconds 3 s after the server wrote the last chunk, however long the host
+  // delayed the body.
+  let date = httpdate::fmt_http_date(now() + Duration::from_secs(7));
+  let reset = (NOW_SECS + 7).to_string();
+  // Counted from the headers, a pause of seconds ends with the body and the retry comes
+  // 3 s early; a moment measured at the headers but waited after the body comes 5 s late.
   let tests = [
     (
       "reset",
       403,
       vec![("x-ratelimit-remaining", "0".to_owned()), ("x-ratelimit-reset", reset)],
+      false,
+      secs(7)..secs(11),
     ),
-    ("date", 429, vec![("retry-after", date)]),
-    ("seconds", 429, vec![("retry-after", "7".to_owned())]),
+    ("date", 429, vec![("retry-after", date)], false, secs(7)..secs(11)),
+    (
+      "seconds",
+      429,
+      vec![("retry-after", "3".to_owned())],
+      true,
+      secs(3)..Duration::from_millis(5500),
+    ),
   ];
-  for (name, status, headers) in tests {
+  for (name, status, headers, from_body_end, window) in tests {
     let arrivals = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&arrivals);
+    let body_end = Arc::new(Mutex::new(None));
+    let ended = Arc::clone(&body_end);
     let server = Server::start(move |_| {
       let first = {
         let mut seen = seen.lock().expect("arrivals lock");
@@ -1626,11 +1678,26 @@ async fn a_pause_is_counted_from_the_end_of_the_error_body() {
         seen.len() == 1
       };
       let headers = headers.clone();
+      let ended = Arc::clone(&ended);
       async move {
         if !first {
           return text(200, "{}");
         }
-        let mut reply = slow(status, Some(3), Duration::from_secs(1));
+        let body = stream::unfold(0_usize, move |sent| {
+          let ended = Arc::clone(&ended);
+          async move {
+            if sent == 5 {
+              *ended.lock().expect("end lock") = Some(Instant::now());
+              return None;
+            }
+            sleep(Duration::from_secs(1)).await;
+            Some((Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"x"))), sent + 1))
+          }
+        });
+        let mut reply = hyper::Response::builder()
+          .status(status)
+          .body(BodyExt::boxed_unsync(StreamBody::new(body)))
+          .expect("reply builds");
         for (name, value) in headers {
           let value = HeaderValue::from_str(&value).expect("header value");
           reply.headers_mut().insert(HeaderName::from_static(name), value);
@@ -1646,12 +1713,14 @@ async fn a_pause_is_counted_from_the_end_of_the_error_body() {
       .clock(move || now() + start.elapsed());
     get(&client, server.url(LATEST)).await.expect("the second try fits the budget");
     let arrivals = arrivals.lock().expect("arrivals lock").clone();
-    let gap = arrivals[1] - arrivals[0];
+    let from = if from_body_end {
+      body_end.lock().expect("end lock").expect("the body ended")
+    } else {
+      start
+    };
+    let waited = arrivals[1] - from;
     assert_eq!(arrivals.len(), 2, "{name}");
-    assert!(
-      gap >= secs(10) && gap <= secs(10) + Duration::from_millis(100),
-      "{name}: {gap:?}"
-    );
+    assert!(window.contains(&waited), "{name}: {waited:?}");
   }
 }
 
@@ -1906,7 +1975,7 @@ async fn pages(client: &Client, first: Url) -> Result<Vec<Release>> {
   session.pages(&CancellationToken::new(), first).await
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn pages_follow_the_next_links_in_order() {
   let seq = Sequence::start(vec![
     page_step(RELEASES, r#"[{"id":1},{"id":2}]"#, Some(&format!("{NEXT}, {LAST}"))),
@@ -1920,7 +1989,7 @@ async fn pages_follow_the_next_links_in_order() {
   seq.check();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn pages_accept_an_empty_list_and_fail_without_a_partial_result() {
   let seq = Sequence::start(vec![page_step(RELEASES, "[]", None)]).await;
   let client = test_client(&seq.url("/"));
@@ -1944,7 +2013,7 @@ async fn pages_accept_an_empty_list_and_fail_without_a_partial_result() {
   seq.check();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn pages_stop_at_a_loop() {
   let tests = [
     (
@@ -1979,7 +2048,7 @@ async fn pages_stop_at_a_loop() {
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn pages_that_are_not_lists_of_releases_are_json_errors() {
   let tests = [
     ("object", r#"{"id":1}"#, "page: expected an array"),
@@ -1994,7 +2063,7 @@ async fn pages_that_are_not_lists_of_releases_are_json_errors() {
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn only_a_get_reads_the_link_header() {
   let link = r#"<https://[>; rel="next""#;
   let seq = Sequence::start(vec![
@@ -2014,7 +2083,7 @@ async fn only_a_get_reads_the_link_header() {
   seq.check();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_relative_link_is_resolved_after_a_redirect() {
   let seq = Sequence::start(vec![
     Step::new("GET", RELEASES, 301, "").header("Location", "/repositories/1/releases"),
@@ -2032,7 +2101,7 @@ async fn a_relative_link_is_resolved_after_a_redirect() {
   seq.check();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_next_page_on_another_origin_is_refused_without_a_request() {
   let other = Server::start(|_| async { text(200, "[]") }.boxed()).await;
   let link = format!("<{}>; rel=\"next\"", other.url("/stolen"));
