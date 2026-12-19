@@ -24,6 +24,24 @@ jobs:
           fetch-depth: 0
           submodules: recursive
           persist-credentials: false
+      - name: restore Rust caches
+        id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/rust-lib-ci
+            target
+          key: rust-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: check
+        run: scripts/check.sh
+      - name: save Rust caches
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cache/rust-lib-ci
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
   linters:
     name: linters
     timeout-minutes: 11
