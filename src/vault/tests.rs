@@ -1,10 +1,11 @@
-//! Tests of the Vault client against local servers; time is virtual.
+//! Tests of the Vault client against local servers. Tests that wait for the server run
+//! in real time; time is virtual only where a timer decides the outcome, and the clock is
+//! held while the sockets are at work.
 
 // cspell:ignore reqwest httpdate
 
 use std::collections::VecDeque;
 use std::error::Error as _;
-use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,7 +13,6 @@ use std::time::Duration;
 use futures_util::FutureExt;
 use reqwest::Url;
 use reqwest::header::{self, HeaderMap, HeaderValue};
-use tokio::net::TcpListener;
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 
@@ -20,8 +20,8 @@ use super::{
   Client, DEFAULT_TIMEOUT, ERROR_BODY_LIMIT, Error, SecretRef, base_url, retry_after,
 };
 use crate::Output;
-use crate::ghted::tests::{fast, no_retries, now, raw_server};
-use crate::net::tests::{Reply, Server, slow, text};
+use crate::ghted::tests::{fast, no_retries, now, raw_server, raw_server_timed};
+use crate::net::tests::{Reply, Server, hold_clock, refused_url, slow, text};
 use crate::net::{self, Proxy, Timeouts};
 use crate::retry::Backoff;
 use crate::tests::SharedBuf;
@@ -39,6 +39,7 @@ fn answer(status: u16, body: &'static str) -> Answer {
 /// A request that reached [`Vault`].
 #[derive(Clone)]
 struct Seen {
+  at: Instant,
   path: String,
   headers: HeaderMap,
 }
@@ -62,10 +63,8 @@ impl Vault {
         answers.front().cloned().expect("an answer")
       };
       let path = request.uri().path().to_owned();
-      log
-        .lock()
-        .expect("seen lock")
-        .push(Seen { path, headers: request.headers().clone() });
+      let headers = request.headers().clone();
+      log.lock().expect("seen lock").push(Seen { at: Instant::now(), path, headers });
       let mut reply = text(status, body);
       if let Some(after) = after {
         let value = HeaderValue::from_str(&after).expect("header value");
@@ -105,14 +104,6 @@ fn bare() -> SecretRef {
 
 async fn read(client: &Client, secret: &SecretRef) -> super::Result<String> {
   client.read(&CancellationToken::new(), secret).await
-}
-
-/// URL of a local port where nothing listens.
-async fn closed_port() -> Url {
-  let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind a port");
-  let addr = listener.local_addr().expect("local address");
-  drop(listener);
-  Url::parse(&format!("http://{addr}/")).expect("URL parses") // DevSkim: ignore DS137138
 }
 
 // Go: TestNewVaultClient; the missing address and token do not compile, the custom
@@ -248,7 +239,7 @@ async fn references_built_by_hand_are_checked() {
 
 // Go: TestVaultClient_ReadVaultKVv2 "success" and "mount without path",
 // Test_buildVaultKVv2Path.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_secret_value_is_read() {
   let tests = [
     ("with path", foo(), "/v1/secret/data/foo"),
@@ -283,7 +274,7 @@ fn addresses_with_a_host_are_accepted() {
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn the_scheme_of_the_address_may_be_in_capitals() {
   let vault = Vault::start(vec![answer(200, SECRET)]).await;
   let address = vault.server.url("/").as_str().to_uppercase();
@@ -292,7 +283,7 @@ async fn the_scheme_of_the_address_may_be_in_capitals() {
 }
 
 // Fix of Go: the path of the address stays in front of /v1, segments are escaped.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn the_address_path_is_kept_and_segments_are_escaped() {
   let vault = Vault::start(vec![answer(200, SECRET)]).await;
   let client = test_client(&vault.server.url("/vault/"));
@@ -302,7 +293,7 @@ async fn the_address_path_is_kept_and_segments_are_escaped() {
 }
 
 // Go: TestVaultClient_ReadVaultKVv2, the failures, and Test_vaultSecretPath.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failures_of_the_answer_are_reported() {
   let tests = [
     (foo(), 404, "", "vault secret secret/foo not found"),
@@ -359,7 +350,7 @@ async fn failures_of_the_answer_are_reported() {
 
 // Go: TestVaultClient_ReadVaultKVv2 "non 2xx status" and "bad json": both are retried
 // now and fail when the retries run out.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failures_that_are_retried_end_with_the_last_one() {
   let vault = Vault::start(vec![answer(500, "boom")]).await;
   let err = read(&vault.client(), &foo()).await.expect_err("500");
@@ -371,7 +362,7 @@ async fn failures_that_are_retried_end_with_the_last_one() {
   assert!(err.to_string().starts_with("decode vault response: "), "{err}");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn retriable_answers_are_repeated() {
   for (status, body) in [
     (408, "late"),
@@ -388,7 +379,7 @@ async fn retriable_answers_are_repeated() {
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn other_failure_statuses_are_not_repeated() {
   for status in [300, 400, 401, 403, 404, 405, 499] {
     let vault = Vault::start(vec![answer(status, "no"), answer(200, SECRET)]).await;
@@ -398,31 +389,31 @@ async fn other_failure_statuses_are_not_repeated() {
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn retry_after_pauses_the_retry() {
-  let date = httpdate::fmt_http_date(now() + Duration::from_secs(60));
-  for (status, after) in [(408, "60".to_owned()), (429, "60".to_owned()), (503, date)] {
+  let date = httpdate::fmt_http_date(now() + Duration::from_secs(3));
+  for (status, after) in [(408, "3".to_owned()), (429, "3".to_owned()), (503, date)] {
     let first = Answer(status, "wait", Some(after.clone()));
     let vault = Vault::start(vec![first, answer(200, SECRET)]).await;
-    let client = vault.client().backoff(Backoff::new());
-    let start = Instant::now();
+    let client = vault.client().backoff(fast().max_retries_time(Duration::from_secs(10)));
     assert_eq!(read(&client, &foo()).await.expect("second try"), "hunter2");
-    let waited = start.elapsed();
-    assert!(
-      waited >= Duration::from_secs(61) && waited < Duration::from_secs(62),
-      "{after}"
-    );
-    assert_eq!(vault.seen().len(), 2, "{after}");
+    // The backoff waits a millisecond, so a gap of 3 s is the pause of the header; a
+    // gap of 6 s would be the pause waited twice.
+    let seen = vault.seen();
+    assert_eq!(seen.len(), 2, "{after}");
+    let gap = seen[1].at - seen[0].at;
+    assert!(gap >= Duration::from_secs(3), "{after}: {gap:?}");
+    assert!(gap < Duration::from_millis(5500), "{after}: {gap:?}");
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn unusable_or_huge_retry_after_values_add_no_pause_or_end_the_budget() {
   let first = Answer(429, "wait", Some("soon".to_owned()));
   let vault = Vault::start(vec![first, answer(200, SECRET)]).await;
   let start = Instant::now();
   read(&vault.client().backoff(fast()), &foo()).await.expect("second try");
-  assert!(start.elapsed() < Duration::from_secs(1));
+  assert!(start.elapsed() < Duration::from_secs(5));
   for after in ["3600", "99999999999999999999999"] {
     let first = Answer(429, "wait", Some(after.to_owned()));
     let vault = Vault::start(vec![first, answer(200, SECRET)]).await;
@@ -430,7 +421,7 @@ async fn unusable_or_huge_retry_after_values_add_no_pause_or_end_the_budget() {
     let err =
       read(&vault.client().backoff(Backoff::new()), &foo()).await.expect_err(after);
     assert!(matches!(err, Error::Api { status: 429, .. }), "{after}: {err:?}");
-    assert!(start.elapsed() < Duration::from_secs(1), "{after}");
+    assert!(start.elapsed() < Duration::from_secs(5), "{after}");
     assert_eq!(vault.seen().len(), 1, "{after}");
   }
 }
@@ -447,10 +438,10 @@ fn retry_after_takes_seconds_or_a_date() {
   assert_eq!(retry_after("-5", now()), None);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn the_budget_runs_out_on_repeated_failures() {
   let vault = Vault::start(vec![answer(502, "bad gateway")]).await;
-  let budget = Backoff::new().max_retries_time(Duration::from_secs(10));
+  let budget = fast().max_retries_time(Duration::from_millis(20));
   let log = SharedBuf::default();
   let client = vault.client().backoff(budget).stderr(Output::writer(log.clone()));
   let err = read(&client, &foo()).await.expect_err("the budget runs out");
@@ -473,9 +464,9 @@ async fn an_invalid_backoff_is_reported() {
 }
 
 // Go: TestVaultClient_ReadVaultKVv2ConnectionRefused; a network failure is retried.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn network_failures_are_retried() {
-  let url = closed_port().await;
+  let (url, _held) = refused_url();
   let err = read(&test_client(&url), &foo()).await.expect_err("refused");
   assert!(matches!(err, Error::Http(net::Error::Http(_))), "{err:?}");
   assert!(err.source().is_some());
@@ -492,7 +483,7 @@ async fn network_failures_are_retried() {
 }
 
 // Go: TestVaultClient_ReadVaultKVv2BodyReadError, for a secret and for an error body.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_broken_body_is_a_failure() {
   let replies: [(&'static [u8], usize); 3] = [
     (b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort", 2),
@@ -515,7 +506,7 @@ async fn a_broken_body_is_a_failure() {
     assert_eq!(connections.load(Ordering::SeqCst), want);
   }
   let limited: &'static [u8] = concat!(
-    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\n",
+    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3\r\n",
     "Content-Length: 100\r\n\r\nshort",
   )
   .as_bytes();
@@ -524,18 +515,22 @@ async fn a_broken_body_is_a_failure() {
     r#"{"data":{"data":{"password":"hunter2"}}}"#,
   )
   .as_bytes();
-  let (url, connections) = raw_server(vec![limited, ok]).await;
-  let start = Instant::now();
-  let value = read(&test_client(&url).backoff(Backoff::new()), &foo()).await;
+  let (url, connections, accepted) = raw_server_timed(vec![limited, ok]).await;
+  let client =
+    test_client(&url).backoff(fast().max_retries_time(Duration::from_secs(10)));
+  let value = read(&client, &foo()).await;
   assert_eq!(value.expect("after the pause"), "hunter2");
-  assert!(start.elapsed() >= Duration::from_secs(60), "{:?}", start.elapsed());
   assert_eq!(connections.load(Ordering::SeqCst), 2);
+  // The backoff waits a millisecond, so a gap of 3 s is the pause of the header.
+  let accepted = accepted.lock().expect("moments lock").clone();
+  let gap = accepted[1] - accepted[0];
+  assert!(gap >= Duration::from_secs(3), "{gap:?}");
 }
 
-// The timeout of an attempt covers the body: a hanging body of a final status stops the
-// read, others are repeated. The time is virtual, so a host that is slow to deliver the
-// headers cannot expire the attempt before the status is known.
-#[tokio::test(start_paused = true)]
+// The attempt timeout covers the body: a hanging body of a final status stops the read,
+// others are repeated. Real time, as virtual time could skip the timeout before the
+// status is known; 2 s leave a loaded host room.
+#[tokio::test]
 async fn hanging_bodies_time_out() {
   for (status, repeated) in [(200, true), (500, true), (403, false)] {
     let requests = Arc::new(AtomicUsize::new(0));
@@ -546,9 +541,9 @@ async fn hanging_bodies_time_out() {
     })
     .await;
     // The budget counts pauses only, so a short one keeps the attempts few.
-    let budget = fast().max_retries_time(Duration::from_millis(5));
+    let budget = fast().max_retries_time(Duration::from_millis(1));
     let client = test_client(&server.url("/")).backoff(budget);
-    let client = client.timeout(Duration::from_millis(200));
+    let client = client.timeout(Duration::from_secs(2));
     let err = read(&client, &foo()).await.expect_err("hanging body");
     assert!(
       matches!(err, Error::Timeout { what: "vault request", .. }),
@@ -560,7 +555,7 @@ async fn hanging_bodies_time_out() {
 
 // Statuses outside 100-599 still end the read: Go treated anything not 2xx alike, and 5xx
 // alone is repeated.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn statuses_above_599_are_not_repeated() {
   let replies: Vec<&'static [u8]> = vec![
     b"HTTP/1.1 600 X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno",
@@ -576,7 +571,7 @@ async fn statuses_above_599_are_not_repeated() {
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_error_body_is_cut_at_the_limit() {
   let long: &'static str = Box::leak("x".repeat(ERROR_BODY_LIMIT + 100).into_boxed_str());
   let vault = Vault::start(vec![answer(400, long)]).await;
@@ -590,9 +585,21 @@ async fn an_error_body_is_cut_at_the_limit() {
 #[tokio::test(start_paused = true)]
 async fn an_attempt_without_a_timeout_is_limited_to_30_seconds() {
   let hits = Arc::new(AtomicUsize::new(0));
+  // The clock is held until each attempt reaches the server. The second attempt starts
+  // when the first one has run out and the pause of 1 ms has passed, so its hold starts
+  // then too.
+  let holder = Arc::new(Mutex::new(Some(hold_clock())));
   let counter = Arc::clone(&hits);
   let server = Server::start(move |_| {
-    counter.fetch_add(1, Ordering::SeqCst);
+    let first = counter.fetch_add(1, Ordering::SeqCst) == 0;
+    drop(holder.lock().expect("hold lock").take());
+    if first {
+      let holder = Arc::clone(&holder);
+      tokio::spawn(async move {
+        sleep(DEFAULT_TIMEOUT + Duration::from_millis(1)).await;
+        *holder.lock().expect("hold lock") = Some(hold_clock());
+      });
+    }
     std::future::pending::<Reply>().boxed()
   })
   .await;
@@ -617,22 +624,25 @@ async fn an_attempt_without_a_timeout_is_limited_to_30_seconds() {
   assert!(start.elapsed() < Duration::from_secs(61), "{:?}", start.elapsed());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn slow_answers_time_out() {
   let server = Server::start(|_| std::future::pending::<Reply>().boxed()).await;
-  let client = test_client(&server.url("/")).timeout(Duration::from_secs(2));
+  // The server stays silent, so short real limits cannot be beaten by an answer.
+  let client = test_client(&server.url("/")).timeout(Duration::from_millis(300));
   let start = Instant::now();
   let err = read(&client, &foo()).await.expect_err("attempt timeout");
   assert!(matches!(err, Error::Timeout { what: "vault request", .. }), "{err:?}");
-  assert_eq!(err.to_string(), "vault request exceeded 2s");
+  assert_eq!(err.to_string(), "vault request exceeded 300ms");
   assert!(start.elapsed() < Duration::from_secs(3));
-  let short = Timeouts { response_header: Duration::from_secs(1), ..Timeouts::default() };
+  let short =
+    Timeouts { response_header: Duration::from_millis(300), ..Timeouts::default() };
   let err =
     read(&test_client(&server.url("/")).timeouts(short), &foo()).await.expect_err("net");
   assert!(matches!(err, Error::Timeout { .. }), "{err:?}");
   let server =
     Server::start(|_| async { slow(200, None, Duration::from_secs(10)) }.boxed()).await;
-  let stall = Timeouts { response_stall: Duration::from_secs(3), ..Timeouts::default() };
+  let stall =
+    Timeouts { response_stall: Duration::from_millis(300), ..Timeouts::default() };
   let err = read(&test_client(&server.url("/")).timeouts(stall), &foo())
     .await
     .expect_err("stall");
@@ -650,30 +660,30 @@ async fn a_canceled_token_sends_nothing() {
   assert!(vault.seen().is_empty());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn cancellation_ends_an_attempt_or_a_pause() {
-  let server =
-    Server::start(|_| async { slow(200, None, Duration::from_secs(10)) }.boxed()).await;
   let token = CancellationToken::new();
-  // jscpd:ignore-start
   let cancel = token.clone();
-  tokio::spawn(async move {
-    sleep(Duration::from_secs(1)).await;
+  // The cancellation comes once the attempt has reached the server.
+  let server = Server::start(move |_| {
     cancel.cancel();
-  });
-  // jscpd:ignore-end
+    async { slow(200, None, Duration::from_secs(10)) }.boxed()
+  })
+  .await;
   let err =
     test_client(&server.url("/")).read(&token, &foo()).await.expect_err("canceled");
   assert!(matches!(err, Error::Canceled { last: None }), "{err:?}");
   let vault = Vault::start(vec![answer(500, "boom")]).await;
   let token = CancellationToken::new();
   let cancel = token.clone();
+  // The failure comes long before the cancellation, which comes long before the pause
+  // ends.
   tokio::spawn(async move {
-    sleep(Duration::from_millis(500)).await;
+    sleep(Duration::from_secs(2)).await;
     cancel.cancel();
   });
-  let err =
-    vault.client().backoff(Backoff::new()).read(&token, &foo()).await.expect_err("pause");
+  let pause = Backoff::new().initial(Duration::from_secs(5));
+  let err = vault.client().backoff(pause).read(&token, &foo()).await.expect_err("pause");
   let Error::Canceled { last: Some(last) } = &err else {
     panic!("canceled with the last failure: {err:?}");
   };
@@ -683,7 +693,7 @@ async fn cancellation_ends_an_attempt_or_a_pause() {
 }
 
 // Fix of Go: a redirect to another origin does not carry the token.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn the_token_does_not_follow_a_redirect_to_another_origin() {
   let target = Vault::start(vec![answer(200, SECRET)]).await;
   let location = target.server.url("/v1/secret/data/foo").to_string();

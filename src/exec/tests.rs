@@ -99,6 +99,33 @@ impl Read for BlockingReader {
   }
 }
 
+/// Reader that waits until the program has closed its input and then gives bytes without
+/// end; dropping it creates `release`, which lets the program exit.
+struct LateReader {
+  closed: PathBuf,
+  release: PathBuf,
+}
+
+impl Read for LateReader {
+  fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    // Ten seconds of real time end a test whose program never closes its input.
+    for _ in 0..1000 {
+      if self.closed.exists() {
+        break;
+      }
+      std::thread::sleep(Duration::from_millis(10));
+    }
+    buf.fill(b'x');
+    Ok(buf.len())
+  }
+}
+
+impl Drop for LateReader {
+  fn drop(&mut self) {
+    let _ = fs::write(&self.release, "");
+  }
+}
+
 /// Command, its name and the check of its error for table tests.
 type Case = (&'static str, Command, fn(&Error) -> bool);
 
@@ -342,6 +369,32 @@ async fn stdin_reader_survives_interrupts_and_unread_input() {
     .args(["-c", "true"])
     .stdin(Stdin::reader(io::repeat(b'x').take(1 << 20)))
     .run(&token)
+    .await
+    .expect("unread input is not a failure");
+}
+
+// The program closes its input and stays until the reader is dropped. The reader is
+// dropped once the feeding has ended, which endless input does only by a failed write,
+// so the write fails before the program can exit.
+#[tokio::test]
+async fn a_failed_write_of_unread_input_ends_the_feeding() {
+  let dir = TempDir::new().expect("temp dir");
+  let body = concat!(
+    "exec 0<&-\n",
+    ": > \"$1\"\n",
+    "for _ in {1..1000}; do\n",
+    "  [[ -e \"$2\" ]] && exit 0\n",
+    "  sleep 0.01\n",
+    "done\n",
+    "exit 1",
+  );
+  let program = script(dir.path(), "closes-input", body);
+  let (closed, release) = (dir.path().join("closed"), dir.path().join("release"));
+  let reader = LateReader { closed: closed.clone(), release: release.clone() };
+  Command::new(&program)
+    .args([&closed, &release])
+    .stdin(Stdin::reader(reader))
+    .run(&CancellationToken::new())
     .await
     .expect("unread input is not a failure");
 }

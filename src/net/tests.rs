@@ -1,5 +1,6 @@
-//! Tests of the net module against local servers; time is virtual unless a test checks
-//! the kernel write timeout.
+//! Tests of the net module against local servers. Time is virtual only where a timer
+//! decides the outcome, and the clock is held while the sockets are at work; tests that
+//! wait for the sockets themselves run in real time.
 
 // cspell:ignore reqwest hyper oneshot combinators Unsync unsync
 
@@ -7,9 +8,10 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::os::fd::AsFd;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -23,7 +25,7 @@ use hyper::body::{Frame, Incoming};
 use reqwest::header::{self, HeaderMap, HeaderValue};
 use reqwest::{Method, StatusCode, Url};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -238,11 +240,30 @@ impl<F: Future> Future for Late<F> {
   }
 }
 
+/// Event that ends a [`hold_clock`].
+pub(crate) type Release = mpsc::Sender<()>;
+
+/// Holds the paused clock until the returned [`Release`] fires or is dropped.
+///
+/// While a blocking task runs, tokio does not advance paused time even if the runtime
+/// idles, so a timer cannot overtake sockets at work; once it ends, the clock jumps
+/// to the next timer.
+///
+/// A guard of 30 s of real time ends a hold whose release never comes, so a lost
+/// release slows the test instead of hanging it.
+pub(crate) fn hold_clock() -> Release {
+  let (release, held) = mpsc::channel();
+  tokio::task::spawn_blocking(move || {
+    let _ = held.recv_timeout(Duration::from_secs(30));
+  });
+  release
+}
+
 /// URL of a local port that refuses connections, with the socket that holds the port.
 ///
 /// A socket that is bound but does not listen refuses connections, and while the test
 /// keeps it nobody else is given the port, unlike a port freed by closing a listener.
-fn refused_url() -> (Url, TcpSocket) {
+pub(crate) fn refused_url() -> (Url, TcpSocket) {
   let socket = TcpSocket::new_v4().expect("socket is created");
   socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).expect("bind a local port");
   let addr = socket.local_addr().expect("local address of the socket");
@@ -264,6 +285,29 @@ async fn connect_error(url: Url) -> reqwest::Error {
   let client =
     http_client_with(Duration::from_secs(5), Proxy::Direct).expect("client builds");
   client.get(url).send().await.expect_err("the connection is refused")
+}
+
+/// Sends a GET for `url` and returns the response once its headers arrive; the clock is
+/// held meanwhile, so only the timers of the body run in virtual time.
+async fn held_get(
+  client: &ApiClient,
+  token: &CancellationToken,
+  url: Url,
+) -> reqwest::Response {
+  let release = hold_clock();
+  let get = request(Method::GET, url, Body::Empty);
+  let response = send(token, client, get, &timeouts()).await.expect("headers arrive");
+  drop(release);
+  response
+}
+
+/// Server that sends `release` on every request and never answers it.
+async fn silent_server(release: Release) -> Server {
+  Server::start(move |_| {
+    let _ = release.send(());
+    futures_util::future::pending().boxed()
+  })
+  .await
 }
 
 async fn send_ok(client: &ApiClient, request: Request) -> (StatusCode, String) {
@@ -315,7 +359,32 @@ fn errors_display_their_cause() {
   assert_eq!(Error::Canceled.to_string(), "canceled");
 }
 
+// Canary of the tokio behavior that `hold_clock` relies on: it must fail first when an
+// update of tokio changes it.
 #[tokio::test(start_paused = true)]
+async fn hold_clock_stops_virtual_time_until_released() {
+  let start = Instant::now();
+  let release = hold_clock();
+  let timer = sleep(Duration::from_secs(5));
+  tokio::pin!(timer);
+  // A real wait on another thread leaves the runtime idle with only the timer pending.
+  let (wake, woken) = tokio::sync::oneshot::channel();
+  std::thread::spawn(move || {
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = wake.send(());
+  });
+  tokio::select! {
+    biased;
+    () = &mut timer => panic!("the clock moved while it was held"),
+    _ = woken => {}
+  }
+  assert_eq!(start.elapsed(), Duration::ZERO);
+  release.send(()).expect("the hold is waiting");
+  timer.await;
+  assert_eq!(start.elapsed(), Duration::from_secs(5));
+}
+
+#[tokio::test]
 async fn errors_name_the_root_cause_once() {
   let client = direct_client();
   let (refused, _held) = refused_url();
@@ -344,7 +413,7 @@ async fn errors_name_the_root_cause_once() {
   assert!(text.starts_with("HTTP request failed after its body started: "), "{text}");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn errors_without_a_source_end_with_their_own_text() {
   let server = Server::start(|_| async { text(500, "") }.boxed()).await;
   let client = direct_client();
@@ -359,7 +428,7 @@ async fn errors_without_a_source_end_with_their_own_text() {
   assert!(text.ends_with(')'), "{text}");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn http_client_opens_a_connection_per_request() {
   let server = Server::start(|_| async { text(200, "ok") }.boxed()).await;
   let client =
@@ -371,7 +440,7 @@ async fn http_client_opens_a_connection_per_request() {
   assert_eq!(server.accepted(), 3);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn send_delivers_every_body_kind() {
   let server = Server::start(|request| echo(request).boxed()).await;
   let client = direct_client();
@@ -385,7 +454,7 @@ async fn send_delivers_every_body_kind() {
   let empty = Body::Bytes(Bytes::new());
   let (_, got) = send_ok(&client, request(Method::POST, url.clone(), empty)).await;
   assert_eq!(got, "POST 0 - 0 - - -");
-  let unknown = chunks(3, 1000, Duration::from_secs(1));
+  let unknown = chunks(3, 1000, Duration::from_millis(10));
   let (_, got) = send_ok(&client, request(Method::PUT, url.clone(), unknown)).await;
   assert_eq!(got, "PUT - - 3000 - - -");
   let Body::Stream { stream, .. } = chunks(2, 1000, Duration::ZERO) else {
@@ -397,7 +466,7 @@ async fn send_delivers_every_body_kind() {
 }
 
 // jscpd:ignore-start
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn send_sets_content_length_zero_only_for_methods_with_a_body() {
   let server = redirect_server(unused_url()).await;
   let client = direct_client();
@@ -423,7 +492,7 @@ async fn send_sets_content_length_zero_only_for_methods_with_a_body() {
 // jscpd:ignore-end
 
 // jscpd:ignore-start
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn send_sends_content_length_for_an_empty_body_only_with_post_put_and_patch() {
   let server = redirect_server(unused_url()).await;
   let client = direct_client();
@@ -447,7 +516,7 @@ async fn send_sends_content_length_for_an_empty_body_only_with_post_put_and_patc
 }
 // jscpd:ignore-end
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn send_fails_when_the_body_stream_fails() {
   let server = Server::start(|request| echo(request).boxed()).await;
   let client = direct_client();
@@ -466,7 +535,6 @@ async fn send_fails_when_the_body_stream_fails() {
 
 #[tokio::test(start_paused = true)]
 async fn send_times_out_waiting_for_headers_of_a_request_without_body() {
-  let server = Server::start(|_| futures_util::future::pending().boxed()).await;
   let client = direct_client();
   let empty_stream = || {
     let Body::Stream { stream, .. } = chunks(0, 1, Duration::ZERO) else {
@@ -480,6 +548,7 @@ async fn send_times_out_waiting_for_headers_of_a_request_without_body() {
     ("empty stream of known length", Method::PUT, empty_stream()),
   ];
   for (name, method, body) in tests {
+    let server = silent_server(hold_clock()).await;
     let start = Instant::now();
     let result = send(
       &CancellationToken::new(),
@@ -500,7 +569,10 @@ async fn send_times_out_waiting_for_headers_of_a_request_without_body() {
 
 #[tokio::test(start_paused = true)]
 async fn send_starts_the_header_timeout_after_the_body() {
-  let server = Server::start(|request| {
+  let release = hold_clock();
+  let server = Server::start(move |request| {
+    // The head comes before the slow body, so the clock runs from here on.
+    let _ = release.send(());
     async move {
       let _ = request.into_body().collect().await;
       futures_util::future::pending::<Reply>().await
@@ -543,11 +615,14 @@ async fn send_counts_the_header_timeout_from_the_end_of_a_body_when_polled_late(
     let handed = Arc::new(Mutex::new(None));
     let body = {
       let (gate, handed) = (Arc::clone(&gate), Arc::clone(&handed));
+      let release = hold_clock();
       let stream = stream::once(async move {
         // The connection takes the chunk right after this, and from then on the task
         // of `send` is not polled until the driver below opens the gate.
         *handed.lock().expect("lock") = Some(Instant::now());
         gate.close();
+        // The connection is up, so only the timers decide from here on.
+        drop(release);
         Ok::<_, io::Error>(Bytes::from_static(b"hello"))
       })
       .boxed();
@@ -599,14 +674,17 @@ async fn send_takes_an_expired_header_timeout_over_a_ready_response_when_polled_
   for (name, kind, limit, reply, poll) in tests {
     let gate = Arc::new(Gate::default());
     let received = Arc::new(Mutex::new(None));
+    let release = hold_clock();
     let server = {
       let (gate, received) = (Arc::clone(&gate), Arc::clone(&received));
       Server::start(move |request| {
         let (gate, received) = (Arc::clone(&gate), Arc::clone(&received));
+        let release = release.clone();
         async move {
           let _ = request.into_body().collect().await;
           *received.lock().expect("lock") = Some(Instant::now());
           gate.close();
+          let _ = release.send(());
           sleep(Duration::from_secs(reply)).await;
           text(200, "ready")
         }
@@ -631,6 +709,7 @@ async fn send_takes_an_expired_header_timeout_over_a_ready_response_when_polled_
       gate: Arc::clone(&gate),
       close_after_first_poll: false,
     };
+    let held: Mutex<Option<Release>> = Mutex::new(None);
     let driver = async {
       let wait = async {
         while received.lock().expect("lock").is_none() {
@@ -640,6 +719,15 @@ async fn send_takes_an_expired_header_timeout_over_a_ready_response_when_polled_
       timeout(Duration::from_secs(30), wait).await.expect("the request arrives");
       sleep(Duration::from_secs(poll)).await;
       gate.open();
+      // A response that is ready in time must not lose to the clock while it is read.
+      if reply < limit {
+        *held.lock().expect("lock") = Some(hold_clock());
+      }
+    };
+    let late = async {
+      let result = late.await;
+      drop(held.lock().expect("lock").take());
+      result
     };
     let (result, ()) = tokio::join!(late, driver);
     if reply > limit {
@@ -655,20 +743,25 @@ async fn send_takes_an_expired_header_timeout_over_a_ready_response_when_polled_
 }
 // jscpd:ignore-end
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn send_keeps_a_long_upload_alive() {
   let server = Server::start(|request| echo(request).boxed()).await;
-  let client = direct_client();
-  let upload = chunks(5, 10, Duration::from_secs(4));
-  let (status, got) =
-    send_ok(&client, request(Method::PUT, server.url("/"), upload)).await;
+  let short = Timeouts { response_header: Duration::from_secs(2), ..timeouts() };
+  let client = api_client_with(&short, Proxy::Direct).expect("client builds");
+  // The upload takes 3 s, longer than the 2 s header timeout.
+  let upload = chunks(5, 10, Duration::from_millis(600));
+  let put = request(Method::PUT, server.url("/"), upload);
+  let token = CancellationToken::new();
+  let response = send(&token, &client, put, &short).await.expect("request succeeds");
+  let status = response.status();
+  let got = response.text().await.expect("body arrives");
   assert_eq!(status, StatusCode::OK);
   assert_eq!(got, "PUT - - 50 - - -");
 }
 
 #[tokio::test(start_paused = true)]
 async fn send_stops_on_cancel() {
-  let server = Server::start(|_| futures_util::future::pending().boxed()).await;
+  let server = silent_server(hold_clock()).await;
   let client = direct_client();
   let token = CancellationToken::new();
   let canceler = token.clone();
@@ -686,7 +779,7 @@ async fn send_stops_on_cancel() {
   assert!(matches!(result, Err(Error::Canceled)));
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn send_marks_refused_connections_unsent() {
   let client = direct_client();
   let (refused, _held) = refused_url();
@@ -711,7 +804,7 @@ async fn send_marks_refused_connections_unsent() {
 }
 
 // jscpd:ignore-start
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn send_marks_a_connect_error_nested_in_the_body_as_sent() {
   let (refused, _held) = refused_url();
   let server = Server::start(|request| {
@@ -748,21 +841,29 @@ async fn send_marks_a_connect_error_nested_in_the_body_as_sent() {
   }
 }
 
+/// Reads the head of a request and closes the connection. The explicit shutdown sends
+/// FIN at once; closing the descriptor alone waits for every copy of it, like the one
+/// a process forked by a parallel test holds.
+async fn close_after_head(mut stream: TcpStream) {
+  let mut head = [0_u8; 1024];
+  let _ = stream.read(&mut head).await;
+  let _ = stream.shutdown().await;
+}
+
 /// Local server that reads the head of each request and closes the connection.
 async fn closing_server() -> Url {
   let listener = bind_local().await;
   let url = http_url(listener.local_addr().expect("address"));
   tokio::spawn(async move {
     loop {
-      let (mut stream, _) = listener.accept().await.expect("accept a connection");
-      let mut head = [0_u8; 1024];
-      let _ = stream.read(&mut head).await;
+      let (stream, _) = listener.accept().await.expect("accept a connection");
+      close_after_head(stream).await;
     }
   });
   url
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn send_marks_a_connection_closed_after_the_request_sent() {
   let url = closing_server().await;
   let client = direct_client();
@@ -787,7 +888,34 @@ async fn send_marks_a_connection_closed_after_the_request_sent() {
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
+async fn a_closed_connection_is_seen_while_a_child_holds_the_socket() {
+  let dir = tempfile::TempDir::new().expect("temporary directory");
+  let holder = crate::exec::tests::script(dir.path(), "holder", "exec sleep 30");
+  let listener = bind_local().await;
+  let url = http_url(listener.local_addr().expect("address"));
+  let server = tokio::spawn(async move {
+    let (stream, _) = listener.accept().await.expect("accept a connection");
+    // The child holds a copy of the socket, as a fork that has not reached `exec` yet.
+    let copy = stream.as_fd().try_clone_to_owned().expect("socket is duplicated");
+    let child = std::process::Command::new(holder)
+      .stdin(std::process::Stdio::from(copy))
+      .spawn()
+      .expect("holder starts");
+    close_after_head(stream).await;
+    child
+  });
+  let get = request(Method::GET, url, Body::Empty);
+  let result = send(&CancellationToken::new(), &direct_client(), get, &timeouts()).await;
+  let mut child = server.await.expect("server task ends");
+  let _ = child.kill();
+  let _ = child.wait();
+  let err = result.expect_err("a closed connection fails");
+  assert!(matches!(err, Error::Http(_)), "{err}");
+  assert!(!request_unsent(&err));
+}
+
+#[tokio::test]
 async fn send_marks_a_failed_tls_handshake_unsent() {
   let tests: [(&str, Option<&[u8]>); 2] = [
     ("closes after ClientHello", None),
@@ -814,6 +942,7 @@ async fn send_marks_a_failed_tls_handshake_unsent() {
         if let Some(reply) = reply {
           let _ = stream.write_all(reply).await;
         }
+        let _ = stream.shutdown().await;
       }
     });
     let url = Url::parse(&format!("https://{addr}/")).expect("URL parses");
@@ -848,7 +977,7 @@ async fn send_marks_a_connect_timeout_unsent() {
   let _listener = socket.listen(1).expect("listen");
   let mut queued = vec![];
   while let Ok(connection) =
-    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100))
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))
   {
     queued.push(connection);
     assert!(queued.len() < 64, "the accept queue never fills");
@@ -866,8 +995,8 @@ async fn send_marks_a_connect_timeout_unsent() {
 // jscpd:ignore-end
 
 /// Server for the redirect tests: `/<status>` redirects to `/echo`, `/bare` is a 302
-/// without `Location`, `/ftp` is a 302 to an FTP URL, `/loop` redirects to itself,
-/// `/away` redirects to `target` and `/mute` is a 302 to `/silent`, which never answers.
+/// without `Location`, `/ftp` is a 302 to an FTP URL, `/loop` redirects to itself and
+/// `/away` redirects to `target`.
 async fn redirect_server(target: Url) -> Server {
   let target = target.to_string();
   Server::start(move |request| {
@@ -878,8 +1007,6 @@ async fn redirect_server(target: Url) -> Server {
         "/bare" => redirect(302, None),
         "/loop" => redirect(302, Some("/loop")),
         "/away" => redirect(307, Some(&target)),
-        "/mute" => redirect(302, Some("/silent")),
-        "/silent" => futures_util::future::pending().await,
         "/ftp" => redirect(302, Some("ftp://files/file")),
         path => {
           let status = path[1..].parse().expect("status path");
@@ -890,6 +1017,25 @@ async fn redirect_server(target: Url) -> Server {
     .boxed()
   })
   .await
+}
+
+/// Server whose `/mute` is a 302 to `/silent`, which sends `release` and never answers,
+/// and the number of requests that reached `/silent`.
+async fn muted_server(release: Release) -> (Server, Arc<AtomicUsize>) {
+  let silent = Arc::new(AtomicUsize::new(0));
+  let reached = Arc::clone(&silent);
+  let server = Server::start(move |request| {
+    if request.uri().path() == "/mute" {
+      return async { redirect(302, Some("/silent")) }.boxed();
+    }
+    if request.uri().path() == "/silent" {
+      reached.fetch_add(1, Ordering::SeqCst);
+    }
+    let _ = release.send(());
+    futures_util::future::pending().boxed()
+  })
+  .await;
+  (server, silent)
 }
 
 fn with_credentials(mut request: Request) -> Request {
@@ -904,7 +1050,7 @@ fn with_credentials(mut request: Request) -> Request {
   request
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn send_redirects_rewrite_the_method_as_reqwest_does() {
   let server = redirect_server(unused_url()).await;
   let client = direct_client();
@@ -955,7 +1101,7 @@ async fn send_redirects_rewrite_the_method_as_reqwest_does() {
   }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn send_drops_credentials_on_another_origin() {
   let other = Server::start(|request| echo(request).boxed()).await;
   let server = redirect_server(other.url("/echo")).await;
@@ -966,7 +1112,7 @@ async fn send_drops_credentials_on_another_origin() {
   assert_eq!(got, "GET - text/plain 0 - - -");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn send_returns_redirects_it_cannot_follow() {
   let server = redirect_server(unused_url()).await;
   let client = direct_client();
@@ -984,7 +1130,7 @@ async fn send_returns_redirects_it_cannot_follow() {
   assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn send_stops_after_ten_redirects() {
   let server = redirect_server(unused_url()).await;
   let client = direct_client();
@@ -994,7 +1140,7 @@ async fn send_stops_after_ten_redirects() {
   assert_eq!(server.accepted(), 11);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn send_marks_a_failed_redirect_as_sent() {
   let (refused, _held) = refused_url();
   let targets = [
@@ -1020,7 +1166,7 @@ async fn send_marks_a_failed_redirect_as_sent() {
 // jscpd:ignore-start
 #[tokio::test(start_paused = true)]
 async fn send_times_out_waiting_for_headers_after_a_redirect() {
-  let server = redirect_server(unused_url()).await;
+  let (server, silent) = muted_server(hold_clock()).await;
   let client = direct_client();
   let get = request(Method::GET, server.url("/mute"), Body::Empty);
   let err = send(&CancellationToken::new(), &client, get, &timeouts())
@@ -1028,11 +1174,12 @@ async fn send_times_out_waiting_for_headers_after_a_redirect() {
     .expect_err("the redirect target is silent");
   assert!(!request_unsent(&err));
   assert!(matches!(err, Error::Timeout { what: "response headers", .. }), "{err}");
+  assert_eq!(silent.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(start_paused = true)]
 async fn send_stops_on_cancel_after_a_redirect() {
-  let server = redirect_server(unused_url()).await;
+  let (server, silent) = muted_server(hold_clock()).await;
   let client = direct_client();
   let token = CancellationToken::new();
   let canceler = token.clone();
@@ -1046,10 +1193,11 @@ async fn send_stops_on_cancel_after_a_redirect() {
     .expect_err("the redirect target is silent");
   assert!(!request_unsent(&err));
   assert!(matches!(err, Error::Canceled), "{err}");
+  assert_eq!(silent.load(Ordering::SeqCst), 1);
 }
 // jscpd:ignore-end
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn stall_body_reads_a_complete_body() {
   let server = Server::start(|_| async { text(200, "complete") }.boxed()).await;
   let client = direct_client();
@@ -1065,8 +1213,7 @@ async fn stall_body_stops_a_silent_body() {
     Server::start(|_| async { slow(200, None, Duration::from_secs(10)) }.boxed()).await;
   let client = direct_client();
   let token = CancellationToken::new();
-  let get = request(Method::GET, server.url("/"), Body::Empty);
-  let response = send(&token, &client, get, &timeouts()).await.expect("headers arrive");
+  let response = held_get(&client, &token, server.url("/")).await;
   let start = Instant::now();
   let result = StallBody::new(response, &timeouts()).bytes(&token).await;
   assert!(
@@ -1075,43 +1222,57 @@ async fn stall_body_stops_a_silent_body() {
   assert_eq!(start.elapsed(), Duration::from_secs(3));
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn stall_body_stops_a_slow_body_at_the_read_timeout() {
+  // Chunks come every 0.5 s, within the 2 s silence limit, so only a silence timer
+  // that is not re-armed per chunk could end the body, as `Stalled`, before the read
+  // limit. Real time: the limits leave a loaded host seconds.
   let server =
-    Server::start(|_| async { slow(200, None, Duration::from_secs(1)) }.boxed()).await;
+    Server::start(|_| async { slow(200, None, Duration::from_millis(500)) }.boxed())
+      .await;
   let client = direct_client();
   let token = CancellationToken::new();
   let get = request(Method::GET, server.url("/"), Body::Empty);
   let response = send(&token, &client, get, &timeouts()).await.expect("headers arrive");
-  let short = Timeouts { response_read: Duration::from_secs(5), ..timeouts() };
+  let short = Timeouts {
+    response_stall: Duration::from_secs(2),
+    response_read: Duration::from_secs(4),
+    ..timeouts()
+  };
   let start = Instant::now();
   let result = StallBody::new(response, &short).bytes(&token).await;
   assert!(matches!(result, Err(Error::Timeout { what: "response read", .. })));
-  assert_eq!(start.elapsed(), Duration::from_secs(5));
+  let elapsed = start.elapsed();
+  assert!(elapsed >= Duration::from_secs(4), "{elapsed:?}");
+  assert!(elapsed < Duration::from_secs(7), "{elapsed:?}");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn stall_body_counts_silence_only_while_reading() {
   let server = Server::start(|_| async { text(200, "early") }.boxed()).await;
   let client = direct_client();
   let token = CancellationToken::new();
   let get = request(Method::GET, server.url("/"), Body::Empty);
   let response = send(&token, &client, get, &timeouts()).await.expect("headers arrive");
-  let body = StallBody::new(response, &timeouts());
-  sleep(Duration::from_secs(10)).await;
+  let short = Timeouts { response_stall: Duration::from_secs(2), ..timeouts() };
+  let body = StallBody::new(response, &short);
+  sleep(Duration::from_secs(3)).await;
   assert_eq!(body.bytes(&token).await.expect("body arrives"), "early");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn stall_body_counts_silence_from_the_start_of_reading() {
+  // The chunk comes 4 s after the headers: past the 3 s silence limit if it were counted
+  // from the creation of the body, but 0.5 s after the read starts.
   let server =
-    Server::start(|_| async { slow(200, Some(1), Duration::from_secs(5)) }.boxed()).await;
+    Server::start(|_| async { slow(200, Some(1), Duration::from_secs(4)) }.boxed()).await;
   let client = direct_client();
   let token = CancellationToken::new();
   let get = request(Method::GET, server.url("/"), Body::Empty);
   let response = send(&token, &client, get, &timeouts()).await.expect("headers arrive");
-  let body = StallBody::new(response, &timeouts());
-  sleep(Duration::from_secs(4)).await;
+  let short = Timeouts { response_stall: Duration::from_secs(3), ..timeouts() };
+  let body = StallBody::new(response, &short);
+  sleep(Duration::from_millis(3500)).await;
   assert_eq!(body.bytes(&token).await.expect("body arrives"), "x");
 }
 
@@ -1120,8 +1281,7 @@ async fn stall_body_stops_ready_data_after_the_read_timeout() {
   let server = Server::start(|_| async { text(200, "late") }.boxed()).await;
   let client = direct_client();
   let token = CancellationToken::new();
-  let get = request(Method::GET, server.url("/"), Body::Empty);
-  let response = send(&token, &client, get, &timeouts()).await.expect("headers arrive");
+  let response = held_get(&client, &token, server.url("/")).await;
   let short = Timeouts { response_read: Duration::from_secs(5), ..timeouts() };
   let mut body = StallBody::new(response, &short);
   sleep(Duration::from_secs(6)).await;
@@ -1148,8 +1308,7 @@ async fn stall_body_reports_the_earlier_expired_cause_when_polled_late() {
     ("read limit before silence", Duration::from_secs(3), Duration::from_secs(7), false),
   ];
   for (name, delay, poll_at, stalled) in tests {
-    let get = request(Method::GET, server.url("/"), Body::Empty);
-    let response = send(&token, &client, get, &timeouts()).await.expect("headers arrive");
+    let response = held_get(&client, &token, server.url("/")).await;
     let start = Instant::now();
     let mut body = StallBody::new(response, &short);
     sleep(delay).await;
@@ -1221,8 +1380,7 @@ async fn stall_body_takes_an_expired_timer_over_a_ready_chunk_when_polled_late()
     let server =
       Server::start(move |_| async move { slow(200, Some(1), chunk) }.boxed()).await;
     let short = Timeouts { response_stall, response_read, ..timeouts() };
-    let get = request(Method::GET, server.url("/"), Body::Empty);
-    let response = send(&token, &client, get, &timeouts()).await.expect("headers arrive");
+    let response = held_get(&client, &token, server.url("/")).await;
     let start = Instant::now();
     let mut body = StallBody::new(response, &short);
     sleep(delay).await;
@@ -1232,9 +1390,19 @@ async fn stall_body_takes_an_expired_timer_over_a_ready_chunk_when_polled_late()
       gate: Arc::clone(&gate),
       close_after_first_poll: true,
     };
+    let held: Mutex<Option<Release>> = Mutex::new(None);
     let driver = async {
       sleep(poll.saturating_sub(delay)).await;
       gate.open();
+      // A chunk that came in time must not lose to the clock while it is read.
+      if want == "chunk" {
+        *held.lock().expect("lock") = Some(hold_clock());
+      }
+    };
+    let late = async {
+      let result = late.await;
+      drop(held.lock().expect("lock").take());
+      result
     };
     let (result, ()) = tokio::join!(late, driver);
     assert_eq!(start.elapsed(), poll, "{name}");
@@ -1252,7 +1420,7 @@ async fn stall_body_takes_an_expired_timer_over_a_ready_chunk_when_polled_late()
 }
 // jscpd:ignore-end
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn stall_body_stops_on_cancel() {
   let server =
     Server::start(|_| async { slow(200, None, Duration::from_secs(1)) }.boxed()).await;
@@ -1265,7 +1433,7 @@ async fn stall_body_stops_on_cancel() {
   assert!(matches!(result, Err(Error::Canceled)));
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn stall_body_passes_a_truncated_body_through() {
   let listener = bind_local().await;
   let url = http_url(listener.local_addr().expect("address"));
@@ -1275,6 +1443,7 @@ async fn stall_body_passes_a_truncated_body_through() {
     let _ = stream.read(&mut head).await;
     let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc";
     stream.write_all(reply).await.expect("reply is written");
+    stream.shutdown().await.expect("connection is closed");
   });
   let client = direct_client();
   let token = CancellationToken::new();
