@@ -27,7 +27,7 @@
 use std::ffi::OsString;
 use std::fs::{OpenOptions, Permissions};
 use std::future::Future;
-use std::io::{self, Write as _};
+use std::io;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -453,7 +453,7 @@ impl Download {
       open_part: self.open_part,
       set_mode: self.set_mode,
     };
-    let retries = retries.stderr(job.stderr.output());
+    let retries = retries.stderr(job.log_output());
     retries.run(token, || job.attempt(token)).await.map_err(|err| match err {
       retry::Error::Canceled { .. } => Error::Canceled,
       retry::Error::Failed(err) => err,
@@ -695,7 +695,7 @@ impl Job {
       }
       return Err(self.discard(Error::Status { status, body: String::new() }));
     }
-    let mut watchdog = self.watchdog();
+    let mut watchdog = self.watchdog(bar);
     if status != StatusCode::OK && status != StatusCode::PARTIAL_CONTENT {
       let body = watchdog.snippet(&mut response).await;
       return Err(Error::Status { status, body }.into());
@@ -816,8 +816,17 @@ impl Job {
     Ok(())
   }
 
+  fn log_output(&self) -> Output {
+    let output = self.stderr.output();
+    if self.ci_mode == Some(false) {
+      crate::progress::terminal_log_output(output)
+    } else {
+      output
+    }
+  }
+
   /// Returns the watchdog of one response body.
-  fn watchdog(&self) -> Watchdog {
+  fn watchdog(&self, bar: &Bar) -> Watchdog {
     let window = self.stall_timeout;
     Watchdog {
       window,
@@ -828,7 +837,7 @@ impl Job {
         "==> {}: transfer stalled (<{} B in {window:?}), aborting\n",
         self.name, self.stall_limit
       ),
-      log: SharedOutput::stderr(self.stderr.output()),
+      log: bar.log_output(|| self.log_output()),
     }
   }
 }
@@ -842,7 +851,7 @@ struct Watchdog {
   deadline: Option<Instant>,
   received: u64,
   alarm: String,
-  log: SharedOutput,
+  log: Output,
 }
 
 impl Watchdog {
@@ -858,7 +867,7 @@ impl Watchdog {
       && Instant::now() >= end
     {
       if self.received < self.limit {
-        let _ = self.log.write_all(self.alarm.as_bytes());
+        crate::progress::log_line(&mut self.log, &self.alarm);
         return Err(Error::Stalled { limit: self.limit, window: self.window });
       }
       self.received = 0;

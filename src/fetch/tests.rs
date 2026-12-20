@@ -2,7 +2,7 @@
 //! in real time; time is virtual only where a timer decides the outcome, and the clock
 //! is held only in the tests that call `hold_clock`.
 
-// cspell:ignore reqwest hyper unsync unrequested foob fooba
+// cspell:ignore reqwest hyper unsync unrequested foob fooba Kalarm
 
 // jscpd:ignore-start
 
@@ -38,9 +38,9 @@ use super::{
   resolve_total, sha256_file, unsatisfied_size, window_end,
 };
 use crate::Output;
-use crate::exec::SharedOutput;
 use crate::net::Proxy;
 use crate::net::tests::{Reply, Server, hold_clock, slow, text};
+use crate::progress::{Element, Progress};
 use crate::retry::Backoff;
 use crate::tests::SharedBuf;
 
@@ -414,7 +414,7 @@ fn watchdog(window: Duration, limit: u64, log: &SharedBuf) -> Watchdog {
     deadline: window_end(window),
     received: 0,
     alarm: "alarm\n".to_owned(),
-    log: SharedOutput::stderr(Output::writer(log.clone())),
+    log: Output::writer(log.clone()),
   }
 }
 
@@ -784,6 +784,46 @@ async fn name_labels_the_retry_log() {
   assert!(!log.contains("asset.bin"), "{log}");
 }
 
+#[tokio::test]
+async fn retry_sanitizes_terminal_writer_only() {
+  for terminal in [true, false] {
+    let seen = Seen::default();
+    let server = serve(&seen, |index, _| {
+      if index == 0 {
+        text(503, "problem\u{1b}[2J\r\nnext\nlast\u{7}end")
+      } else {
+        reply(200, &[], BODY)
+      }
+    })
+    .await;
+    let (_dir, dest) = workspace();
+    let log = SharedBuf::default();
+    let download = download(&server.url("/"), &dest)
+      .name("name\u{1b}[31m\r\nline\nend")
+      .backoff(quick())
+      .ci_mode(!terminal)
+      .stderr(Output::writer(log.clone()));
+    fetch_ok(download).await;
+    assert_eq!(seen.all().len(), 2);
+    let text = log.text();
+    let retry = text.split("==> ").nth(1).expect("retry is logged");
+    if terminal {
+      assert!(retry.starts_with("name [31m\nline\nend: download failed: "), "{text:?}");
+      assert!(retry.contains("problem [2J\nnext\nlast end, sleep "), "{text:?}");
+      assert!(!retry.contains("\n\n"), "{text:?}");
+    } else {
+      assert!(
+        retry.starts_with("name\u{1b}[31m\r\nline\nend: download failed: "),
+        "{text:?}"
+      );
+      assert!(
+        retry.contains("problem\u{1b}[2J\r\nnext\nlast\u{7}end, sleep "),
+        "{text:?}"
+      );
+    }
+  }
+}
+
 // Go: TestFetchURL "custom headers are applied"; a Range of the caller never reaches the
 // server and the default User-Agent is added.
 #[tokio::test]
@@ -844,6 +884,107 @@ async fn already_canceled_token_makes_no_request() {
   let err = download(&server.url("/"), &dest).ci_mode(false).run(&token).await;
   assert!(matches!(err, Err(Error::Canceled)), "{err:?}");
   assert_eq!(server.accepted(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn noop_watchdog_cleans_forced_terminal_alarm() {
+  for (ci_mode, inherited, null) in [
+    (Some(false), false, false),
+    (Some(false), true, false),
+    (Some(false), false, true),
+    (None, false, false),
+    (Some(true), false, false),
+  ] {
+    let out = SharedBuf::default();
+    let stderr = if inherited {
+      Output::Inherit
+    } else if null {
+      Output::Null
+    } else {
+      Output::writer(out.clone())
+    };
+    let timeouts = super::Timeouts::default();
+    let job = super::Job {
+      stale: false.into(),
+      client: super::net::api_client_with(&timeouts, Proxy::Direct)
+        .expect("client builds"),
+      timeouts,
+      url: Url::parse("http://localhost/") // DevSkim: ignore DS137138,DS162092
+        .expect("URL parses"),
+      headers: HeaderMap::new(),
+      dest: PathBuf::from("asset"),
+      part: PathBuf::from(".asset.part"),
+      name: "a\x1b[2J\r\nb\n\x07".to_owned(),
+      mode: super::DEFAULT_MODE,
+      sha256: None,
+      stall_timeout: Duration::from_millis(160),
+      stall_limit: 1,
+      ci_mode,
+      no_progress: true,
+      stderr: super::SharedOutput::stderr(stderr),
+      open_part: Arc::new(open_part),
+      set_mode: Arc::new(|path, mode| std::fs::set_permissions(path, mode)),
+    };
+    crate::progress::tests::with_test_stderr(out.clone(), async {
+      let bar = Progress::new().disabled(true).start(&CancellationToken::new());
+      let mut watch = job.watchdog(&bar);
+      sleep(Duration::from_millis(170)).await;
+      assert!(matches!(watch.judge(), Err(Error::Stalled { .. })));
+    })
+    .await;
+    let name = if ci_mode == Some(false) { "a [2J\nb\n " } else { "a\x1b[2J\r\nb\n\x07" };
+    let expected = if null {
+      String::new()
+    } else {
+      format!("==> {name}: transfer stalled (<1 B in 160ms), aborting\n")
+    };
+    assert_eq!(out.text(), expected);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn alarm_appears_above_the_attempt_on_a_terminal_writer() {
+  let out = SharedBuf::default();
+  let other = SharedBuf::default();
+  let bar = Progress::new()
+    .ci_mode(false)
+    .stderr(Output::writer(out.clone()))
+    .elements(&[Element::Bytes])
+    .start(&CancellationToken::new());
+  bar.add_bytes(5);
+  let timeouts = super::Timeouts::default();
+  let job = super::Job {
+    stale: false.into(),
+    client: super::net::api_client_with(&timeouts, Proxy::Direct).expect("client builds"),
+    timeouts,
+    url: Url::parse("http://localhost/") // DevSkim: ignore DS137138,DS162092
+      .expect("URL parses"),
+    headers: HeaderMap::new(),
+    dest: PathBuf::from("asset"),
+    part: PathBuf::from(".asset.part"),
+    name: "asset".to_owned(),
+    mode: super::DEFAULT_MODE,
+    sha256: None,
+    stall_timeout: Duration::from_millis(160),
+    stall_limit: 1,
+    ci_mode: Some(false),
+    no_progress: false,
+    stderr: super::SharedOutput::stderr(Output::writer(other.clone())),
+    open_part: Arc::new(open_part),
+    set_mode: Arc::new(|path, mode| std::fs::set_permissions(path, mode)),
+  };
+  let mut watch = job.watchdog(&bar);
+  sleep(Duration::from_millis(170)).await;
+  assert!(matches!(watch.judge(), Err(Error::Stalled { .. })));
+  bar.finish(Some(&io::Error::other("stalled")));
+  assert_eq!(
+    out.text(),
+    concat!(
+      "5B\r\x1b[2K==> asset: transfer stalled (<1 B in 160ms), aborting\n",
+      "5B\r\x1b[2K5B [failed]\n"
+    )
+  );
+  assert_eq!(other.text(), "");
 }
 
 // Go: Test_watchdog "stall detected aborts transfer".

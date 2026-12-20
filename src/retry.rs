@@ -10,7 +10,6 @@
 
 use std::fmt::Display;
 use std::future::Future;
-use std::io::{self, Write};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -293,12 +292,7 @@ impl Retry {
 
   fn log(&self, line: &str) {
     let mut stderr = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
-    // A broken log stream must not fail the operation it reports on.
-    let _ = match &mut *stderr {
-      Output::Inherit => io::stderr().write_all(line.as_bytes()),
-      Output::Null => Ok(()),
-      Output::Writer(writer) => writer.write_all(line.as_bytes()),
-    };
+    crate::progress::log_line(&mut stderr, line);
   }
 }
 

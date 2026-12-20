@@ -1,16 +1,20 @@
 //! Tests of the progress bar; time is virtual, CI frames are driven by hand.
 
-use std::io;
+// cspell:ignore Jnotice Jalarm Jline hellohello rustix سلام Jسلام bnext Kflush Kafter
+
+use std::fmt::Write as _;
+use std::io::{self, Write};
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 
+use super::terminal::{Lines, Terminal, rows};
 use super::{
   Bar, DEFAULT_REFRESH_RATE, Element, Elements, FRAME_PERIOD, Inner, LINE_WIDTH, Mode,
   Progress, Shared, State, Wave, bar, duration, human_bytes, mode,
@@ -403,18 +407,23 @@ async fn start_draws_the_full_line_by_default() {
 #[tokio::test(start_paused = true)]
 async fn inherited_stderr_is_checked_for_a_terminal() {
   let token = CancellationToken::new();
-  // Whatever the real stderr is, it gets CI lines until the terminal renderer exists.
-  let bar = Progress::new().start(&token);
+  let bar = Progress::new().start_with(&token, || false);
   assert!(matches!(bar.inner, Inner::Ci(_)));
   bar.finish(None);
   let terminal = Progress::new().start_with(&token, || true);
-  assert!(matches!(terminal.inner, Inner::Ci(_)));
-  terminal.finish(None);
+  assert!(matches!(terminal.inner, Inner::Terminal(..)));
+  drop(terminal);
+  let detected = Progress::new().start(&token);
+  assert_eq!(
+    matches!(detected.inner, Inner::Terminal(..)),
+    io::IsTerminal::is_terminal(&io::stderr())
+  );
+  drop(detected);
   tokio::task::yield_now().await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn terminal_mode_draws_ci_lines_into_a_writer() {
+async fn terminal_mode_draws_into_a_writer() {
   let buf = SharedBuf::default();
   let token = CancellationToken::new();
   let bar = Progress::new()
@@ -424,10 +433,793 @@ async fn terminal_mode_draws_ci_lines_into_a_writer() {
     .stderr(Output::writer(buf.clone()))
     .start(&token);
   bar.add_bytes(5);
-  shared(&bar).frame(Instant::now());
+  sleep(ms(149)).await;
+  assert_eq!(buf.text(), "");
+  sleep(ms(5)).await;
+  assert_eq!(buf.text(), "5B/10B");
   bar.finish(None);
   tokio::task::yield_now().await;
-  assert_eq!(buf.text(), "5B/10B\n");
+  assert_eq!(buf.text(), "5B/10B\r\x1b[2K5B/10B\n");
+}
+
+tokio::task_local! {
+  pub(super) static SCREEN: Terminal;
+}
+
+pub(crate) async fn with_test_stderr(
+  out: SharedBuf,
+  task: impl std::future::Future<Output = ()>,
+) {
+  SCREEN.scope(Terminal::new(Box::new(out), || Some(80)), task).await;
+}
+
+#[test]
+fn terminal_line_rejects_invalid_utf8_without_writing() {
+  let (screen, out, _) = display(20);
+  let mut lines = Lines(screen);
+  let error = lines.write(&[0xff]).expect_err("invalid UTF-8 is rejected");
+  assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+  assert_eq!(out.text(), "");
+}
+
+#[tokio::test(start_paused = true)]
+async fn process_lines_go_above_the_active_block() {
+  let (screen, out, _) = display(20);
+  SCREEN
+    .scope(screen, async {
+      let token = CancellationToken::new();
+      let a = bytes("a").ci_mode(false).start(&token);
+      let b = bytes("b").start_with(&token, || true);
+      a.add_bytes(1);
+      b.add_bytes(2);
+      sleep(ms(155)).await;
+      super::println("notice");
+      super::log_line(&mut Output::Inherit, "alarm\n");
+      let ci = bytes("unused").ci_mode(true).start(&token);
+      ci.add_bytes(8);
+      shared(&ci).frame(Instant::now());
+      assert_eq!(
+        out.text(),
+        concat!(
+          "a 1B\nb 2B",
+          "\r\x1b[1A\x1b[Jnotice\na 1B\nb 2B",
+          "\r\x1b[1A\x1b[Jalarm\na 1B\nb 2B",
+          "\r\x1b[1A\x1b[J8B\na 1B\nb 2B",
+        )
+      );
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_writes_above_the_inherited_terminal_block() {
+  let (screen, out, _) = display(20);
+  SCREEN
+    .scope(screen, async {
+      let token = CancellationToken::new();
+      let bars: Vec<_> = [("a", 1), ("b", 2)]
+        .into_iter()
+        .map(|(name, count)| {
+          let bar = bytes(name).ci_mode(false).start(&token);
+          bar.add_bytes(count);
+          bar
+        })
+        .collect();
+      sleep(ms(155)).await;
+      let backoff = crate::retry::Backoff::new()
+        .initial(ms(1))
+        .step(ms(1))
+        .cap(ms(1))
+        .max_retries_time(ms(1));
+      assert_eq!(bars.len(), 2);
+      let retry = crate::retry::Retry::new("operation").backoff(backoff);
+      let mut count = 0;
+      retry
+        .run(&token, || {
+          count += 1;
+          let first = count == 1;
+          async move {
+            if first { Err(crate::retry::Failure::Retry("failure")) } else { Ok(()) }
+          }
+        })
+        .await
+        .expect("the retry succeeds");
+      assert_eq!(
+        out.text(),
+        concat!(
+          "a 1B\nb 2B\r\x1b[1A\x1b[J",
+          "==> operation failed: failure, sleep 1ms, elapsed 0ns of 1ms\n",
+          "a 1B\nb 2B"
+        )
+      );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn forced_inherited_terminal_sanitizes_download_retry() {
+  use crate::net::tests::{Server, text};
+  use futures_util::FutureExt as _;
+  let server =
+    Server::start(|_| async { text(503, "bad\u{1b}[2J\r\nline") }.boxed()).await;
+  let dir = tempfile::tempdir().unwrap();
+  let (screen, out, _) = display(40);
+  SCREEN
+    .scope(screen, async {
+      let backoff = crate::retry::Backoff::new()
+        .initial(ms(1))
+        .step(ms(1))
+        .cap(ms(1))
+        .max_retries_time(ms(1));
+      let result =
+        crate::fetch::Download::new(server.url("/").as_str(), dir.path().join("file"))
+          .proxy(crate::net::Proxy::Direct)
+          .name("name\u{1b}[31m\r\nline")
+          .ci_mode(false)
+          .backoff(backoff)
+          .run(&CancellationToken::new())
+          .await;
+      assert!(result.is_err());
+    })
+    .await;
+  let output = out.text();
+  let retry = output.split("==> ").nth(1).expect("retry is logged");
+  assert!(retry.starts_with("name [31m\nline: download failed:"), "{output:?}");
+  assert!(retry.contains("bad [2J\nline, sleep"), "{output:?}");
+}
+
+#[test]
+fn terminal_handles_idle_and_dropped_runtimes() {
+  for cancel in [false, true] {
+    let first =
+      tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let second =
+      tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let (screen, out, _) = display(20);
+    let token = CancellationToken::new();
+    let bar = first.block_on(async {
+      tokio::time::pause();
+      let bar = attach(bytes("a"), &screen, &token);
+      bar.add_bytes(1);
+      tokio::task::yield_now().await;
+      bar
+    });
+    let neighbor = second.block_on(async {
+      tokio::time::pause();
+      let neighbor = attach(bytes("b"), &screen, &CancellationToken::new());
+      neighbor.add_bytes(2);
+      tokio::task::yield_now().await;
+      sleep(ms(155)).await;
+      neighbor
+    });
+    assert_eq!(out.text(), "a 1B\nb 2B");
+    first.block_on(async {
+      tokio::time::advance(ms(155)).await;
+      tokio::task::yield_now().await;
+    });
+    assert_eq!(out.text(), "a 1B\nb 2B");
+    if cancel {
+      token.cancel();
+      second.block_on(async {
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+      });
+    } else {
+      drop(first);
+    }
+    bar.finish(None);
+    let final_row = if cancel { "" } else { "a 1B\n" };
+    assert_eq!(out.text(), format!("a 1B\nb 2B\r\x1b[1A\x1b[J{final_row}b 2B"));
+    drop(neighbor);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_zero_bytes_finish_as_data_not_a_waiting_frame() {
+  for failed in [false, true] {
+    let (screen, out, _) = display(if failed { 22 } else { 13 });
+    let config = Progress::new().elements(&[Element::Bytes, Element::Bar]);
+    let bar = attach(config, &screen, &CancellationToken::new());
+    let error = io::Error::other("failed");
+    bar.finish(failed.then_some(&error as &dyn std::error::Error));
+    let mark = if failed { " [failed]" } else { "" };
+    assert_eq!(out.text(), format!("0B -#O=-     {mark}\n"));
+  }
+}
+
+fn display(width: u16) -> (Terminal, SharedBuf, Arc<AtomicU16>) {
+  let buf = SharedBuf::default();
+  let cols = Arc::new(AtomicU16::new(width));
+  let source = Arc::clone(&cols);
+  let screen =
+    Terminal::new(Box::new(buf.clone()), move || Some(source.load(Ordering::Relaxed)));
+  (screen, buf, cols)
+}
+
+fn attach(config: Progress, screen: &Terminal, token: &CancellationToken) -> Bar {
+  config.start_on(token, || true, |_| screen.clone())
+}
+
+fn bytes(name: &str) -> Progress {
+  Progress::new().name(name).elements(&[Element::Bytes])
+}
+
+#[tokio::test(start_paused = true)]
+async fn block_uses_the_shortest_period_and_moves_finals_above_neighbors() {
+  let (screen, out, _) = display(20);
+  let token = CancellationToken::new();
+  let a = attach(bytes("a").refresh_rate(ms(200)), &screen, &token);
+  a.add_bytes(1);
+  sleep(ms(20)).await;
+  let b = attach(bytes("b").refresh_rate(ms(50)), &screen, &token);
+  b.add_bytes(2);
+  screen.fire(b.data().unwrap());
+  assert_eq!(out.text(), "");
+  sleep(ms(35)).await;
+  let mut want = String::from("a 1B\nb 2B");
+  assert_eq!(out.text(), want);
+  let c = attach(bytes("c").refresh_rate(ms(200)), &screen, &token);
+  c.add_bytes(3);
+  sleep(ms(50)).await;
+  want.push_str("\r\x1b[1A\x1b[Ja 1B\nb 2B\nc 3B");
+  assert_eq!(out.text(), want);
+  screen.message("line\r\nnext\t\x1b\n", false);
+  want.push_str("\r\x1b[2A\x1b[Jline\nnext  \na 1B\nb 2B\nc 3B");
+  assert_eq!(out.text(), want);
+  b.finish(None);
+  b.finish(Some(&io::Error::other("too late")));
+  want.push_str("\r\x1b[2A\x1b[Jb 2B\na 1B\nc 3B");
+  sleep(ms(100)).await;
+  assert_eq!(out.text(), want);
+  drop(a);
+  want.push_str("\r\x1b[1A\x1b[Jc 3B");
+  c.add_bytes(1);
+  sleep(ms(100)).await;
+  want.push_str("\r\x1b[2Kc 4B");
+  c.finish(None);
+  want.push_str("\r\x1b[2Kc 4B\n");
+  assert_eq!(out.text(), want);
+  screen.message("after\t\n", false);
+  want.push_str("after\t\n");
+  let again = attach(bytes(""), &screen, &token);
+  again.finish(None);
+  assert_eq!(out.text(), want + "0B\n");
+}
+
+#[tokio::test(start_paused = true)]
+async fn resize_reflows_the_old_text_and_drops_only_the_empty_bar() {
+  let (screen, out, cols) = display(16);
+  let config = Progress::new()
+    .name("界e\u{301}")
+    .total(10)
+    .elements(&[Element::Bar, Element::Percent]);
+  let bar = attach(config, &screen, &CancellationToken::new());
+  bar.add_bytes(5);
+  sleep(ms(155)).await;
+  let mut want = String::from("界e\u{301} [==>--]  50%");
+  assert_eq!(out.text(), want);
+  for (width, repaint) in [
+    (10, "\r\x1b[1A\x1b[J界e\u{301}  50%"),
+    (4, "\r\x1b[1A\x1b[J界e\u{301}  50%"),
+    (3, "\r\x1b[2A\x1b[J界e\u{301}  50%"),
+    (16, "\r\x1b[2K界e\u{301} [==>--]  50%"),
+    (0, "\r\x1b[2K界e\u{301} [==>--]  50%"),
+  ] {
+    cols.store(width, Ordering::Relaxed);
+    sleep(ms(150)).await;
+    want.push_str(repaint);
+    assert_eq!(out.text(), want, "width {width}");
+  }
+  drop(bar);
+  assert_eq!(out.text(), want + "\r\x1b[2K");
+  for (line, width, n) in [
+    ("界界界", 3, 3),
+    ("aa界界", 3, 3),
+    ("界界", 1, 2),
+    ("e\u{301}e\u{301}", 1, 2),
+    ("abcdef", 3, 2),
+  ] {
+    assert_eq!(rows(line, width), n, "{line}");
+  }
+}
+
+#[test]
+fn composed_emoji_groups_wrap_whole() {
+  for (line, width, expected) in [
+    ("👋🏽", 1, 1),
+    ("👋🏽👋🏽", 1, 2),
+    ("👋🏽👋🏽", 2, 2),
+    ("👋🏽👋🏽", 3, 2),
+    ("a👋🏽b", 1, 3),
+    ("a👋🏽b", 2, 3),
+    ("a👋🏽b", 3, 2),
+    ("🏽a", 1, 2),
+    ("👩‍💻", 1, 1),
+    ("👩‍💻👩‍💻", 1, 2),
+  ] {
+    assert_eq!(rows(line, width), expected, "{line:?} at {width}");
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn contextual_width_controls_redraw_after_resize() {
+  assert_eq!(rows("سلام 1B", 3), 2);
+  assert_eq!(rows("سلام", 2), 2);
+  assert_eq!(rows("سلا", 2), 1);
+  assert_eq!(rows("سلا界", 3), 2);
+  assert_eq!(rows("e\u{301}界", 2), 2);
+  for (line, width, expected) in [
+    ("a⌚\u{fe0e}界", 2, 2),
+    ("⌚\u{fe0e}a界", 2, 2),
+    ("a⌚\u{fe0e}界", 1, 3),
+    ("a⌚\u{fe0f}界", 2, 3),
+    ("\u{301}a\u{301}界", 2, 2),
+    ("界\u{301}a", 1, 2),
+  ] {
+    assert_eq!(rows(line, width), expected, "{line:?} at {width}");
+  }
+  for (name, initial, resized, repaint) in [
+    ("سلام", 6, 3, "\r\x1b[3A\x1b[J"),
+    ("a⌚\u{fe0e}界", 10, 2, "\r\x1b[5A\x1b[J"),
+    ("👋🏽", 10, 1, "\r\x1b[7A\x1b[J"),
+  ] {
+    let (screen, out, cols) = display(initial);
+    let token = CancellationToken::new();
+    let bars = [name, "b"].map(|item| attach(bytes(item), &screen, &token));
+    bars[0].add_bytes(1);
+    bars[1].add_bytes(2);
+    sleep(ms(155)).await;
+    let frame = format!("{name} 1B\nb 2B");
+    assert_eq!(out.text(), frame);
+    cols.store(resized, Ordering::Relaxed);
+    sleep(ms(150)).await;
+    assert_eq!(out.text(), format!("{frame}{repaint}{frame}"));
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_wave_survives_zero_columns_and_an_interleaved_ci_line() {
+  let (screen, out, cols) = display(12);
+  let token = CancellationToken::new();
+  let config = Progress::new().name("z").elements(&[Element::Bytes, Element::Bar]);
+  let bar = attach(config, &screen, &token);
+  sleep(ms(155)).await;
+  let mut want = String::from("z -#O=-     ");
+  assert_eq!(out.text(), want);
+  let mut ci =
+    State::new(Box::new(Lines(screen.clone())), 4, Elements::ALL, false, Instant::now());
+  ci.print("CI");
+  want.push_str("\r\x1b[2KCI\nz -#O=-     ");
+  assert_eq!(out.text(), want);
+  cols.store(5, Ordering::Relaxed);
+  bar.add_bytes(1);
+  sleep(ms(150)).await;
+  want.push_str("\r\x1b[2A\x1b[Jz 1B");
+  assert_eq!(out.text(), want);
+  cols.store(15, Ordering::Relaxed);
+  sleep(ms(150)).await;
+  want.push_str("\r\x1b[2Kz 1B -#O=-     ");
+  assert_eq!(out.text(), want);
+  bar.finish(None);
+  assert_eq!(out.text(), want + "\r\x1b[2Kz 1B -#O=-     \n");
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_finals_use_current_bytes_total_and_failure_not_error_text() {
+  let (screen, out, _) = display(12);
+  let token = CancellationToken::new();
+  let mut want = String::new();
+  for (total, count, failed, line) in [
+    (10, 10, false, "10B/10B\n"),
+    (10, 0, true, "0B/10B [failed]\n"),
+    (10_000, 5000, false, "4.9K/9.8K\n"),
+    (200, 1, false, "1B/200B\n"),
+    (0, 0, false, "0B\n"),
+    (0, 2_147_483_657, false, "2.0G\n"),
+  ] {
+    let bar = attach(bytes(""), &screen, &token);
+    bar.set_total(12);
+    bar.set_total(total);
+    bar.add_bytes(0);
+    bar.add_bytes(count);
+    let error = io::Error::other("private detail");
+    bar.finish(failed.then_some(&error as &dyn std::error::Error));
+    want.push_str(line);
+    assert_eq!(out.text(), want);
+  }
+  let eta = || Progress::new().elements(&[Element::Eta]);
+  attach(eta(), &screen, &token).finish(None);
+  attach(eta().name("a\n\x1bb"), &screen, &token).finish(None);
+  attach(eta(), &screen, &token).finish(Some(&io::Error::other("oops")));
+  assert_eq!(out.text(), want + "a  b\n[failed]\n");
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_finals_keep_the_selected_elements_without_bar_or_bytes() {
+  for (elements, present, absent) in [
+    (
+      &[Element::Percent, Element::Bytes][..],
+      &["100B/100B", "100%"][..],
+      &["[", "ETA"][..],
+    ),
+    (
+      &[Element::Eta, Element::Bar, Element::Speed, Element::Elapsed][..],
+      &["0:00:00", "[0B/s]", "[="][..],
+      &["100B", "%", "ETA"][..],
+    ),
+  ] {
+    let (screen, out, _) = display(40);
+    let config = Progress::new().total(100).elements(elements);
+    let bar = attach(config, &screen, &CancellationToken::new());
+    bar.add_bytes(100);
+    bar.finish(None);
+    let result = out.text();
+    for value in present {
+      assert!(result.contains(value), "missing {value:?}: {result:?}");
+    }
+    for value in absent {
+      assert!(!result.contains(value), "unexpected {value:?}: {result:?}");
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_streams_count_data_and_keep_the_speed_after_size_changes() {
+  let (screen, out, _) = display(15);
+  let token = CancellationToken::new();
+  let config =
+    Progress::new().name("up").reverse(true).total(10).elements(&[Element::Bar]);
+  let bar = attach(config, &screen, &token);
+  let mut reader = bar.wrap_reader(&b"hello"[..]);
+  let mut payload = Vec::new();
+  reader.read_to_end(&mut payload).await.unwrap();
+  assert_eq!(payload, b"hello");
+  sleep(ms(155)).await;
+  let mut writer = bar.wrap_writer(Vec::new());
+  writer.write_all(&payload).await.unwrap();
+  assert_eq!(writer.into_inner(), payload);
+  bar.finish(None);
+  assert_eq!(out.text(), "up [----<=====]\r\x1b[2Kup [==========]\n");
+  for use_writer in [false, true] {
+    let (screen, output, _) = display(40);
+    let config = Progress::new().refresh_rate(ms(1000)).elements(&[
+      Element::Bytes,
+      Element::Speed,
+      Element::Percent,
+    ]);
+    let bar = attach(config, &screen, &token);
+    let mut writer = bar.wrap_writer(Vec::new());
+    for _ in 0..2 {
+      if use_writer {
+        writer.write_all(b"hello").await.unwrap();
+      } else {
+        bar.add_bytes(5);
+      }
+      tokio::task::yield_now().await;
+      tokio::time::advance(ms(1000)).await;
+      tokio::task::yield_now().await;
+      bar.set_total(20);
+    }
+    bar.set_total(0);
+    bar.finish(None);
+    assert_eq!(
+      output.text(),
+      "5B [0B/s]\r\x1b[2K10B/20B [5B/s]  50%\r\x1b[2K10B [5B/s]\n"
+    );
+    if use_writer {
+      assert_eq!(writer.into_inner(), b"hellohello");
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn canceled_terminal_registrations_leave_no_task_or_output() {
+  let (screen, out, _) = display(10);
+  for early in [true, false] {
+    let token = CancellationToken::new();
+    if early {
+      token.cancel();
+    }
+    let bar = bytes("a").start_on(
+      &token,
+      || true,
+      |_| {
+        token.cancel();
+        screen.clone()
+      },
+    );
+    assert!(matches!(bar.inner, Inner::Noop));
+    exercise(&bar).await;
+  }
+  for _ in 0..200 {
+    let token = CancellationToken::new();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let other = token.clone();
+    let ready = Arc::clone(&barrier);
+    let cancel = std::thread::spawn(move || {
+      ready.wait();
+      other.cancel();
+    });
+    barrier.wait();
+    let bar = attach(bytes(""), &screen, &token);
+    let state = bar.data().map(Arc::downgrade);
+    cancel.join().unwrap();
+    exercise(&bar).await;
+    drop(bar);
+    sleep(ms(1)).await;
+    assert!(state.is_none_or(|state| state.upgrade().is_none()));
+  }
+  assert_eq!(out.text(), "");
+  let (screen, out, _) = display(20);
+  let neighbor = attach(bytes("neighbor"), &screen, &CancellationToken::new());
+  neighbor.add_bytes(1);
+  sleep(ms(155)).await;
+  for _ in 0..200 {
+    let token = CancellationToken::new();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let ready = Arc::clone(&barrier);
+    let other = token.clone();
+    let cancel = std::thread::spawn(move || {
+      ready.wait();
+      other.cancel();
+    });
+    barrier.wait();
+    let bar = attach(bytes("racing"), &screen, &token);
+    cancel.join().unwrap();
+    tokio::task::yield_now().await;
+    drop(bar);
+    screen.message("check\n", true);
+    assert!(out.text().ends_with(concat!("\r\x1b[2K", "check\nneighbor 1B")));
+  }
+  drop(neighbor);
+  let (screen, out, _) = display(10);
+  let first = CancellationToken::new();
+  let a = attach(bytes("a"), &screen, &first);
+  let b = attach(bytes("b"), &screen, &CancellationToken::new());
+  a.add_bytes(1);
+  b.add_bytes(2);
+  sleep(ms(155)).await;
+  first.cancel();
+  sleep(ms(5)).await;
+  assert_eq!(out.text(), "a 1B\nb 2B\r\x1b[1A\x1b[Jb 2B");
+  exercise(&a).await;
+  drop(b);
+  assert_eq!(out.text(), "a 1B\nb 2B\r\x1b[1A\x1b[Jb 2B\r\x1b[2K");
+}
+
+#[tokio::test(start_paused = true)]
+async fn raw_terminal_starts_each_line_in_column_zero() {
+  use super::terminal::needs_carriage_return;
+  use rustix::termios::OutputModes;
+  assert!(!needs_carriage_return(None));
+  assert!(needs_carriage_return(Some(OutputModes::empty())));
+  assert!(needs_carriage_return(Some(OutputModes::OPOST)));
+  assert!(needs_carriage_return(Some(OutputModes::ONLCR)));
+  assert!(!needs_carriage_return(Some(OutputModes::OPOST | OutputModes::ONLCR)));
+  for raw in [false, true] {
+    let out = SharedBuf::default();
+    let screen = Terminal::with_raw_newlines(Box::new(out.clone()), || Some(4), raw);
+    let token = CancellationToken::new();
+    let a = attach(bytes("a"), &screen, &token);
+    let b = attach(bytes("b"), &screen, &token);
+    a.add_bytes(1);
+    b.add_bytes(2);
+    sleep(ms(155)).await;
+    let nl = if raw { "\n\r" } else { "\n" };
+    let mut expected = format!("a 1B{nl}b 2B");
+    assert_eq!(out.text(), expected);
+    let mut lines = Lines(screen.clone());
+    lines.write_all(b"CI\n").unwrap();
+    write!(expected, "\r\x1b[1A\x1b[JCI{nl}a 1B{nl}b 2B").unwrap();
+    assert_eq!(out.text(), expected);
+    a.finish(None);
+    write!(expected, "\r\x1b[1A\x1b[Ja 1B{nl}b 2B").unwrap();
+    assert_eq!(out.text(), expected);
+    sleep(ms(150)).await;
+    expected.push_str("\r\x1b[2Kb 2B");
+    assert_eq!(out.text(), expected);
+  }
+}
+
+#[derive(Clone)]
+struct LimitedTerminalWriter {
+  out: SharedBuf,
+  remaining: Arc<std::sync::atomic::AtomicUsize>,
+  fail_flush: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Write for LimitedTerminalWriter {
+  fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+    let left = self.remaining.load(Ordering::Relaxed);
+    if left == 0 {
+      return Err(io::Error::from(io::ErrorKind::WouldBlock));
+    }
+    let written = left.min(data.len());
+    self.out.write_all(&data[..written])?;
+    self.remaining.fetch_sub(written, Ordering::Relaxed);
+    Ok(written)
+  }
+
+  fn flush(&mut self) -> io::Result<()> {
+    if self.fail_flush.load(Ordering::Relaxed) {
+      Err(io::Error::other("flush failed"))
+    } else {
+      Ok(())
+    }
+  }
+}
+
+struct LimitedTerminal {
+  screen: Terminal,
+  out: SharedBuf,
+  remaining: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl LimitedTerminal {
+  fn new(limit: usize) -> Self {
+    let out = SharedBuf::default();
+    let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(limit));
+    let writer = LimitedTerminalWriter {
+      out: out.clone(),
+      remaining: Arc::clone(&remaining),
+      fail_flush: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    Self { screen: Terminal::new(Box::new(writer), || Some(20)), out, remaining }
+  }
+}
+
+struct InterruptedTerminalWriter {
+  out: SharedBuf,
+  calls: usize,
+}
+
+impl Write for InterruptedTerminalWriter {
+  fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+    self.calls += 1;
+    if self.calls == 1 || self.calls == 3 {
+      return Err(io::Error::from(io::ErrorKind::Interrupted));
+    }
+    let count = data.len().min(2);
+    self.out.write_all(&data[..count])?;
+    Ok(count)
+  }
+
+  fn flush(&mut self) -> io::Result<()> {
+    Ok(())
+  }
+}
+
+#[test]
+fn terminal_retries_interrupted_writes_without_repeating_prefixes() {
+  let out = SharedBuf::default();
+  let writer = InterruptedTerminalWriter { out: out.clone(), calls: 0 };
+  let screen = Terminal::new(Box::new(writer), || Some(20));
+  screen.message("hello\n", true);
+  assert_eq!(out.text(), "hello\n");
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_escape_is_canceled_before_message() {
+  let LimitedTerminal { screen, out, remaining } = LimitedTerminal::new(usize::MAX);
+  let bar = attach(bytes("a"), &screen, &CancellationToken::new());
+  bar.add_bytes(1);
+  sleep(ms(155)).await;
+  remaining.store(2, Ordering::Relaxed);
+  screen.message("ignored\n", true);
+  remaining.store(usize::MAX, Ordering::Relaxed);
+  screen.message("[2J\n", true);
+  assert_eq!(out.text(), "a 1B\r\x1b\x18[2J\na 1B");
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_cancels_every_partial_control_sequence() {
+  for (names, erase, partial) in [
+    (&["a"][..], "\r\x1b[2K", &[2, 3, 4][..]),
+    (&["a", "b"][..], "\r\x1b[1A\x1b[J", &[2, 3, 4, 6, 7][..]),
+  ] {
+    for count in 1..=erase.len() {
+      let LimitedTerminal { screen, out, remaining } = LimitedTerminal::new(usize::MAX);
+      let bars: Vec<_> = names
+        .iter()
+        .map(|name| {
+          let bar = attach(bytes(name), &screen, &CancellationToken::new());
+          bar.add_bytes(1);
+          bar
+        })
+        .collect();
+      sleep(ms(155)).await;
+      let frame =
+        names.iter().map(|name| format!("{name} 1B")).collect::<Vec<_>>().join("\n");
+      assert_eq!(out.text(), frame);
+      remaining.store(count, Ordering::Relaxed);
+      screen.message("lost\n", true);
+      remaining.store(0, Ordering::Relaxed);
+      screen.message("also lost\n", true);
+      remaining.store(usize::MAX, Ordering::Relaxed);
+      screen.message("[2J\n", true);
+      let prefix = &erase[..count];
+      let cancel = if partial.contains(&count) { "\x18" } else { "" };
+      assert_eq!(out.text(), format!("{frame}{prefix}{cancel}[2J\n{frame}"));
+      drop(bars);
+    }
+  }
+  let LimitedTerminal { screen, out, remaining } = LimitedTerminal::new(2);
+  screen.message("hello\n", true);
+  remaining.store(usize::MAX, Ordering::Relaxed);
+  screen.message("next\n", true);
+  assert_eq!(out.text(), concat!("he", "next\n"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_write_failures_preserve_only_known_geometry() {
+  let out = SharedBuf::default();
+  let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+  let fail_flush = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let mut writer = LimitedTerminalWriter {
+    out: out.clone(),
+    remaining: Arc::clone(&remaining),
+    fail_flush: Arc::clone(&fail_flush),
+  };
+  let screen = Terminal::new(Box::new(writer.clone()), || Some(20));
+  let token = CancellationToken::new();
+  let bars: Vec<_> = [("a", 1), ("b", 2)]
+    .into_iter()
+    .map(|(name, count)| {
+      let bar = attach(bytes(name), &screen, &token);
+      bar.add_bytes(count);
+      bar
+    })
+    .collect();
+  sleep(ms(155)).await;
+  assert_eq!(out.text(), "a 1B\nb 2B");
+  remaining.store(0, Ordering::Relaxed);
+  bars[0].finish(None);
+  remaining.store(usize::MAX, Ordering::Relaxed);
+  screen.message("ok\n", true);
+  assert_eq!(out.text(), "a 1B\nb 2B\r\x1b[1A\x1b[Jok\nb 2B");
+  remaining.store(2, Ordering::Relaxed);
+  screen.message("partial\n", true);
+  remaining.store(usize::MAX, Ordering::Relaxed);
+  screen.message("next\n", true);
+  assert_eq!(out.text(), "a 1B\nb 2B\r\x1b[1A\x1b[Jok\nb 2B\r\x1b\x18next\nb 2B");
+  fail_flush.store(true, Ordering::Relaxed);
+  screen.message("flush\n", true);
+  fail_flush.store(false, Ordering::Relaxed);
+  screen.message("after\n", true);
+  assert!(out.text().ends_with("\r\x1b[2Kflush\nb 2B\r\x1b[2Kafter\nb 2B"));
+  let out = SharedBuf::default();
+  writer.out = out.clone();
+  let screen = Terminal::new(Box::new(writer), || Some(20));
+  attach(bytes("done"), &screen, &token).finish(None);
+  let a = attach(bytes("a"), &screen, &token);
+  let b = attach(bytes("b"), &screen, &token);
+  a.add_bytes(1);
+  b.add_bytes(2);
+  remaining.store(0, Ordering::Relaxed);
+  sleep(ms(155)).await;
+  remaining.store(usize::MAX, Ordering::Relaxed);
+  screen.message("ok\n", true);
+  assert_eq!(out.text(), "done 0B\nok\na 1B\nb 2B");
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_writer_defaults_and_errors() {
+  for missing in [None, Some(0)] {
+    let buf = SharedBuf::default();
+    let screen = Terminal::new(Box::new(buf.clone()), move || missing);
+    let config = Progress::new().elements(&[Element::Percent]);
+    let bar = attach(config, &screen, &CancellationToken::new());
+    sleep(ms(155)).await;
+    assert_eq!(buf.text(), wave_of(80));
+    drop(bar);
+  }
+  let bar = bytes("")
+    .ci_mode(false)
+    .stderr(Output::writer(FailingWriter))
+    .refresh_rate(Duration::MAX)
+    .start(&CancellationToken::new());
+  tokio::task::yield_now().await;
+  bar.finish(None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1536,4 +2328,48 @@ fn duration_formats_hours_minutes_and_seconds() {
   for (secs, want) in cases {
     assert_eq!(duration(secs), want, "{secs}");
   }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_skips_bars_that_have_not_drawn_yet_and_empty_lines() {
+  let (screen, out, _) = display(20);
+  let token = CancellationToken::new();
+  let fresh = attach(bytes("a"), &screen, &token);
+  fresh.add_bytes(1);
+  screen.message("hi\n", false);
+  assert_eq!(out.text(), "hi\n");
+  let silent = attach(Progress::new().elements(&[Element::Percent]), &screen, &token);
+  silent.add_bytes(1);
+  sleep(ms(155)).await;
+  assert_eq!(out.text(), "hi\na 1B");
+  drop(fresh);
+  silent.finish(None);
+  assert_eq!(out.text(), "hi\na 1B\r\x1b[2K");
+}
+
+#[tokio::test(start_paused = true)]
+async fn attached_bars_pick_the_renderer_by_the_same_rules() {
+  let (screen, out, _) = display(20);
+  let token = CancellationToken::new();
+  let ci = SharedBuf::default();
+  let config = bytes("a").ci_mode(true).stderr(Output::writer(ci.clone()));
+  attach(config, &screen, &token).add_bytes(1);
+  assert!(matches!(
+    attach(bytes("a").disabled(true), &screen, &token).inner,
+    Inner::Noop
+  ));
+  let null = attach(bytes("a").stderr(Output::Null), &screen, &token);
+  assert!(matches!(null.inner, Inner::Noop));
+  let canceled = CancellationToken::new();
+  canceled.cancel();
+  assert!(matches!(attach(bytes("a"), &screen, &canceled).inner, Inner::Noop));
+  let plain = attach(bytes("a").stderr(Output::writer(ci)), &screen, &token);
+  assert!(matches!(plain.inner, Inner::Ci(_)));
+  SCREEN
+    .scope(screen.clone(), async {
+      let line = attach(bytes("b").ci_mode(true), &screen, &token);
+      assert!(matches!(line.inner, Inner::Ci(_)));
+    })
+    .await;
+  assert_eq!(out.text(), "");
 }

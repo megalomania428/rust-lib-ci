@@ -35,14 +35,38 @@
 //! With a known size, a line comes when the bar grows by a cell, or without the bar when
 //! the percentage changes, and at least once per second.
 //!
-//! [`Bar::finish`] adds a final line only after a progress line of the same kind, and
-//! only if the bytes or the known size differ from that line, even when the text looks
-//! the same. A short transfer gets none. A 100% line is not repeated while the size is
-//! unchanged; every [`Bar::set_total`] call with a different size, even one back to the
-//! earlier size, starts the lines over, the 100% line included.
+//! In CI, [`Bar::finish`] adds a final line only after a line of the same size kind,
+//! and only if the bytes or known size differ, even if the text looks the same. A short
+//! transfer gets none.
 //!
-//! Only an inherited stderr that is a terminal is detected as a terminal; until the
-//! terminal renderer exists, it gets the CI lines too.
+//! A 100% line is not repeated while the size is unchanged. Every [`Bar::set_total`]
+//! call with a different size, even back to the earlier size, starts the lines over,
+//! including the 100% line.
+//!
+//! On a terminal the bars on the process stderr redraw together at the shortest
+//! active period, starting after one period. A name precedes even the waiting wave.
+//!
+//! Each finished bar leaves one final line above the others, even on a short transfer.
+//! Before the first speed sample, a short transfer can finish with zero speed.
+//!
+//! Cancellation and dropping a bar remove it without a final line.
+//!
+//! Use [`println()`] for messages. Bypassing it, including with a child's inherited
+//! stderr, can break the display.
+//!
+//! Each writer forced into terminal mode has its own block; separate writers targeting
+//! the same screen cannot coordinate.
+//!
+//! The bar or wave fills the remaining columns and disappears when there is no room.
+//! The rest wraps.
+//!
+//! Width comes from stderr on each redraw, falling back to the last valid width or 80
+//! columns, always 80 for an explicit writer.
+//!
+//! Clean redraws require a block that fits vertically and a terminal that wraps old
+//! lines again on resize. Complex emoji may wrap differently across terminals.
+//!
+//! Names show spaces for control characters.
 //!
 //! Frames are written from a Tokio task and the final line from [`Bar::finish`], both
 //! best-effort: write errors are ignored, and the writer must not block. `finish` does
@@ -64,6 +88,35 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::Output;
+
+mod terminal;
+
+use terminal::{Lines, Terminal};
+
+/// Prints a message and a newline on the process stderr above any active bars.
+/// On a terminal, line breaks are kept and other control characters become spaces.
+/// Write errors are ignored, as for the bars themselves.
+pub fn println(message: &str) {
+  terminal::stderr_line(&format!("{message}\n"));
+}
+
+pub(crate) fn terminal_log_output(output: Output) -> Output {
+  match output {
+    Output::Inherit => Output::writer(Lines(terminal::stderr())),
+    Output::Writer(writer) => Output::writer(Lines(Terminal::new(writer, || None))),
+    Output::Null => Output::Null,
+  }
+}
+
+pub(crate) fn log_line(output: &mut Output, line: &str) {
+  match output {
+    Output::Inherit => terminal::stderr_line(line),
+    Output::Null => {}
+    Output::Writer(writer) => {
+      let _ = writer.write_all(line.as_bytes());
+    }
+  }
+}
 
 /// Redraw period of the terminal renderer when [`Progress::refresh_rate`] is not set.
 pub const DEFAULT_REFRESH_RATE: Duration = Duration::from_millis(150);
@@ -140,14 +193,12 @@ impl Elements {
 
 /// Builder of a progress bar; [`Progress::start`] starts drawing it.
 pub struct Progress {
-  #[allow(dead_code, reason = "used by the terminal renderer of task 050")]
   name: String,
   total: u64,
   stderr: Output,
   ci_mode: Option<bool>,
   disabled: bool,
   reverse: bool,
-  #[allow(dead_code, reason = "used by the terminal renderer of task 050")]
   refresh_rate: Duration,
   elements: Elements,
 }
@@ -198,8 +249,7 @@ impl Progress {
 
   /// Forces CI lines (`true`) or the terminal renderer (`false`) for any stderr instead
   /// of the detection, which picks the terminal renderer only for an inherited stderr
-  /// that is a terminal. The terminal renderer is not written yet and draws CI lines
-  /// too.
+  /// that is a terminal. An explicit writer defaults to CI lines.
   #[must_use]
   pub fn ci_mode(mut self, on: bool) -> Self {
     self.ci_mode = Some(on);
@@ -255,19 +305,32 @@ impl Progress {
     token: &CancellationToken,
     stderr_is_terminal: impl FnOnce() -> bool,
   ) -> Bar {
+    self.start_on(token, stderr_is_terminal, |output| match output {
+      Output::Writer(writer) => Terminal::new(writer, || None),
+      _ => terminal::stderr(),
+    })
+  }
+
+  fn start_on(
+    mut self,
+    token: &CancellationToken,
+    stderr_is_terminal: impl FnOnce() -> bool,
+    terminal: impl FnOnce(Output) -> Terminal,
+  ) -> Bar {
     if self.disabled || self.elements.0 == 0 || matches!(self.stderr, Output::Null) {
       return Bar { inner: Inner::Noop };
     }
     let mode = mode(&self.stderr, self.ci_mode, stderr_is_terminal);
-    let out: Box<dyn Write + Send> = match self.stderr {
-      Output::Writer(writer) => writer,
-      _ => Box::new(io::stderr()),
-    };
     let inner = match mode {
-      // The terminal renderer is not written yet, so a terminal gets CI lines too.
-      Mode::Ci | Mode::Terminal => {
+      Mode::Ci => {
+        let out: Box<dyn Write + Send> = match self.stderr {
+          Output::Writer(writer) => writer,
+          _ => Box::new(Lines(terminal::stderr())),
+        };
         Inner::Ci(Shared::start(out, self.total, self.elements, self.reverse, token))
       }
+      Mode::Terminal if token.is_cancelled() => Inner::Noop,
+      Mode::Terminal => terminal(std::mem::take(&mut self.stderr)).start(&self, token),
     };
     Bar { inner }
   }
@@ -301,6 +364,7 @@ pub struct Bar {
 enum Inner {
   Noop,
   Ci(Arc<Shared>),
+  Terminal(Arc<Shared>, Terminal),
   #[cfg(test)]
   Record(tests::Finishes),
 }
@@ -320,34 +384,37 @@ impl Bar {
 
   /// Adds bytes transferred without the wrappers, such as the part of a resumed download.
   pub fn add_bytes(&self, n: u64) {
-    if let Inner::Ci(shared) = &self.inner {
+    if let Some(shared) = self.data() {
       shared.add(n);
     }
   }
 
   /// Sets the full size in bytes once it is known; 0 makes the size unknown again.
   pub fn set_total(&self, total: u64) {
-    if let Inner::Ci(shared) = &self.inner {
+    if let Some(shared) = self.data() {
       shared.lock().set_total(total);
     }
   }
 
-  /// Ends the bar: stops its frames and prints a final line only after a progress line
-  /// of the same size kind, known or unknown, and only if the bytes or the known size
-  /// differ from that line, even when the text looks the same. A 100% line is not
-  /// repeated while the size is unchanged; every [`Bar::set_total`] call with a
-  /// different size, even one back to the earlier size, starts the lines over, the
-  /// 100% line included. `error` marks a failed transfer, which CI lines do not show.
+  /// Ends the bar. On a terminal this prints the current result, with `[failed]` on
+  /// error, unless canceled or the line is empty. Cancellation wins if observed before
+  /// the bar is removed from the block; a later call cannot bring it back.
+  ///
+  /// In CI a final line comes only after a progress line of the same size kind, known
+  /// or unknown, and only if bytes or known size differ, even if the text looks the
+  /// same. CI lines do not show `error`.
+  ///
+  /// A 100% line is not repeated while the size is unchanged. Every [`Bar::set_total`]
+  /// call with a different size, even back to the earlier size, starts the lines over,
+  /// including the 100% line.
+  ///
   /// Only the first call does anything. It does not wait for the frames task, but takes
   /// the lock the frames take and writes the final line itself.
-  pub fn finish(
-    &self,
-    #[cfg_attr(not(test), expect(unused_variables, reason = "CI lines do not show it"))]
-    error: Option<&dyn Error>,
-  ) {
+  pub fn finish(&self, error: Option<&dyn Error>) {
     match &self.inner {
       Inner::Noop => {}
       Inner::Ci(shared) => shared.finish(Instant::now()),
+      Inner::Terminal(shared, screen) => screen.end(shared, Some(error.is_some())),
       #[cfg(test)]
       Inner::Record(finishes) => {
         let mut finishes = finishes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -356,14 +423,32 @@ impl Bar {
     }
   }
 
+  fn data(&self) -> Option<&Arc<Shared>> {
+    match &self.inner {
+      Inner::Ci(shared) | Inner::Terminal(shared, _) => Some(shared),
+      Inner::Noop => None,
+      #[cfg(test)]
+      Inner::Record(_) => None,
+    }
+  }
+
   fn shared(&self) -> Option<Arc<Shared>> {
-    if let Inner::Ci(shared) = &self.inner { Some(Arc::clone(shared)) } else { None }
+    self.data().cloned()
+  }
+
+  pub(crate) fn log_output(&self, fallback: impl FnOnce() -> Output) -> Output {
+    match &self.inner {
+      Inner::Terminal(_, screen) => Output::writer(Lines(screen.clone())),
+      _ => fallback(),
+    }
   }
 }
 
 impl Drop for Bar {
   fn drop(&mut self) {
-    if let Inner::Ci(shared) = &self.inner {
+    if let Inner::Terminal(shared, screen) = &self.inner {
+      screen.end(shared, None);
+    } else if let Inner::Ci(shared) = &self.inner {
       shared.stop.cancel();
       // A tick picked before the cancel waits for the lock and then sees the flag.
       shared.lock().stopped = true;
@@ -696,13 +781,16 @@ impl State {
 
   /// Renders the line of a known size and returns it with its throttling step: the
   /// filled bar cells, or the percentage without the bar.
+  fn pv_line(&self, count: u64, now: Instant) -> (String, usize) {
+    self.pv_at(count, now, None)
+  }
   #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "the fraction lies in [0, 1] and only positions the bar"
   )]
-  fn pv_line(&self, count: u64, now: Instant) -> (String, usize) {
+  fn pv_at(&self, count: u64, now: Instant, columns: Option<usize>) -> (String, usize) {
     let total = self.total;
     let count = count.min(total);
     let complete = count == total;
@@ -725,7 +813,11 @@ impl State {
       return (parts.join(" "), percent);
     }
     let others: usize = parts.iter().chain(&tail).map(|part| part.len() + 1).sum();
-    let width = (LINE_WIDTH - 2).saturating_sub(others);
+    let width = columns.unwrap_or(LINE_WIDTH).saturating_sub(others + 2);
+    if columns.is_some() && width == 0 {
+      parts.append(&mut tail);
+      return (parts.join(" "), percent);
+    }
     let filled = (width as f64 * fraction) as usize;
     parts.push(format!("[{}]", bar(width, filled, !complete, self.reverse)));
     parts.append(&mut tail);
@@ -774,6 +866,7 @@ fn bar(width: usize, filled: usize, cursor: bool, reverse: bool) -> String {
 
 /// Wave of the `fly()` animation of `curl`: a `-=O=-` marker walks to the right and
 /// back while four `#` ride a sine curve, shifted by 5 ticks each.
+#[derive(Clone, Copy)]
 struct Wave {
   tick: usize,
   pos: isize,
