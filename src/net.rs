@@ -349,6 +349,17 @@ pub(crate) async fn send(
   Err(Error::Redirects(MAX_REDIRECTS))
 }
 
+/// Returns the first response so a redirected GET cannot authorize another POST.
+pub(crate) async fn send_once(
+  token: &CancellationToken,
+  client: &ApiClient,
+  request: Request,
+  timeouts: &Timeouts,
+) -> Result<reqwest::Response> {
+  let Request { method, url, headers, mut body } = request;
+  exchange(token, client, &method, &url, &headers, &mut body, timeouts).await
+}
+
 /// Tells a failure of [`send`] that happened before the server got the request.
 ///
 /// Only a connect failure of the first request counts, and only while the connection
