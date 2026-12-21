@@ -33,6 +33,7 @@ use super::{
   ApiClient, Body, Error, Proxy, Request, StallBody, Timeouts, api_client,
   api_client_with, http_client, http_client_with, request_unsent, send,
 };
+use crate::exec::tests::PATIENCE;
 
 /// Response type of the test servers.
 pub(crate) type Reply = hyper::Response<UnsyncBoxBody<Bytes, Infallible>>;
@@ -1240,40 +1241,49 @@ async fn stall_body_stops_a_slow_body_at_the_read_timeout() {
     ..timeouts()
   };
   let start = Instant::now();
-  let result = StallBody::new(response, &short).bytes(&token).await;
+  // Ten times the read limit: the watchdog catches a hang, the error tells the limit.
+  let body = StallBody::new(response, &short);
+  let result =
+    timeout(Duration::from_secs(40), body.bytes(&token)).await.expect("in time");
   assert!(matches!(result, Err(Error::Timeout { what: "response read", .. })));
   let elapsed = start.elapsed();
   assert!(elapsed >= Duration::from_secs(4), "{elapsed:?}");
-  assert!(elapsed < Duration::from_secs(7), "{elapsed:?}");
 }
 
 #[tokio::test]
 async fn stall_body_counts_silence_only_while_reading() {
+  // The body is ready at once and read 11 s later: a 10 s silence limit counted from the
+  // creation of the body would have run out a second before, while one counted from the
+  // read leaves a loaded host 10 s.
   let server = Server::start(|_| async { text(200, "early") }.boxed()).await;
   let client = direct_client();
   let token = CancellationToken::new();
   let get = request(Method::GET, server.url("/"), Body::Empty);
   let response = send(&token, &client, get, &timeouts()).await.expect("headers arrive");
-  let short = Timeouts { response_stall: Duration::from_secs(2), ..timeouts() };
+  let short = Timeouts { response_stall: Duration::from_secs(10), ..timeouts() };
   let body = StallBody::new(response, &short);
-  sleep(Duration::from_secs(3)).await;
-  assert_eq!(body.bytes(&token).await.expect("body arrives"), "early");
+  sleep(Duration::from_secs(11)).await;
+  let read = timeout(PATIENCE, body.bytes(&token)).await.expect("in time");
+  assert_eq!(read.expect("body arrives"), "early");
 }
 
 #[tokio::test]
 async fn stall_body_counts_silence_from_the_start_of_reading() {
-  // The chunk comes 4 s after the headers: past the 3 s silence limit if it were counted
-  // from the creation of the body, but 0.5 s after the read starts.
+  // The chunk comes 20 s after the headers: past the 15 s silence limit if it were
+  // counted from the creation of the body, but 3 s after the read starts at 17 s, which
+  // leaves a loaded host 12 s.
   let server =
-    Server::start(|_| async { slow(200, Some(1), Duration::from_secs(4)) }.boxed()).await;
+    Server::start(|_| async { slow(200, Some(1), Duration::from_secs(20)) }.boxed())
+      .await;
   let client = direct_client();
   let token = CancellationToken::new();
   let get = request(Method::GET, server.url("/"), Body::Empty);
   let response = send(&token, &client, get, &timeouts()).await.expect("headers arrive");
-  let short = Timeouts { response_stall: Duration::from_secs(3), ..timeouts() };
+  let short = Timeouts { response_stall: Duration::from_secs(15), ..timeouts() };
   let body = StallBody::new(response, &short);
-  sleep(Duration::from_millis(3500)).await;
-  assert_eq!(body.bytes(&token).await.expect("body arrives"), "x");
+  sleep(Duration::from_secs(17)).await;
+  let read = timeout(PATIENCE, body.bytes(&token)).await.expect("in time");
+  assert_eq!(read.expect("body arrives"), "x");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1472,13 +1482,11 @@ async fn api_client_drops_a_connection_that_stops_reading() {
   let client = api_client_with(&short, Proxy::Direct).expect("client builds");
   let size = 64 << 20;
   let upload = Body::Bytes(Bytes::from(vec![0_u8; size]));
-  let start = std::time::Instant::now();
-  let result =
-    send(&CancellationToken::new(), &client, request(Method::POST, url, upload), &short)
-      .await;
+  let token = CancellationToken::new();
+  let sending = send(&token, &client, request(Method::POST, url, upload), &short);
+  let result = timeout(PATIENCE, sending).await.expect("in time");
   drop(held);
   let err = result.expect_err("an unread upload fails");
   assert!(matches!(&err, Error::Sent(source) if source.is_timeout()), "{err}");
   assert!(!request_unsent(&err));
-  assert!(start.elapsed() < Duration::from_secs(10));
 }

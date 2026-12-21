@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::FutureExt;
+use futures_util::future::join_all;
 use reqwest::Url;
 use reqwest::header::{self, HeaderMap, HeaderValue};
 use tokio::time::{Instant, sleep};
@@ -20,7 +21,10 @@ use super::{
   Client, DEFAULT_TIMEOUT, ERROR_BODY_LIMIT, Error, SecretRef, base_url, retry_after,
 };
 use crate::Output;
-use crate::ghted::tests::{fast, no_retries, now, raw_server, raw_server_timed};
+use crate::exec::tests::{PATIENCE, eventually};
+use crate::ghted::tests::{
+  announced_below, fast, no_retries, now, raw_server, raw_server_timed,
+};
 use crate::net::tests::{Reply, Server, hold_clock, refused_url, slow, text};
 use crate::net::{self, Proxy, Timeouts};
 use crate::retry::Backoff;
@@ -391,37 +395,43 @@ async fn other_failure_statuses_are_not_repeated() {
 
 #[tokio::test]
 async fn retry_after_pauses_the_retry() {
-  let date = httpdate::fmt_http_date(now() + Duration::from_secs(3));
-  for (status, after) in [(408, "3".to_owned()), (429, "3".to_owned()), (503, date)] {
+  let date = httpdate::fmt_http_date(now() + Duration::from_secs(10));
+  let cases = [(408, "10".to_owned()), (429, "10".to_owned()), (503, date)];
+  // The cases run at once, so the long pauses cost the time of one.
+  let cases = cases.map(|(status, after)| async move {
     let first = Answer(status, "wait", Some(after.clone()));
     let vault = Vault::start(vec![first, answer(200, SECRET)]).await;
-    let client = vault.client().backoff(fast().max_retries_time(Duration::from_secs(10)));
+    let client = vault.client().backoff(fast().max_retries_time(Duration::from_secs(15)));
     assert_eq!(read(&client, &foo()).await.expect("second try"), "hunter2");
-    // The backoff waits a millisecond, so a gap of 3 s is the pause of the header; a
-    // gap of 6 s would be the pause waited twice.
+    // The backoff waits a millisecond, so a gap of 10 s is the pause of the header; a
+    // gap of 20 s would be the pause waited twice, and the 9 s between leave a loaded
+    // host room.
     let seen = vault.seen();
     assert_eq!(seen.len(), 2, "{after}");
     let gap = seen[1].at - seen[0].at;
-    assert!(gap >= Duration::from_secs(3), "{after}: {gap:?}");
-    assert!(gap < Duration::from_millis(5500), "{after}: {gap:?}");
-  }
+    assert!(gap >= Duration::from_secs(10), "{after}: {gap:?}");
+    assert!(gap < Duration::from_secs(19), "{after}: {gap:?}");
+  });
+  // Ten times the pause: a hang, not a slow host.
+  tokio::time::timeout(PATIENCE * 4, join_all(cases)).await.expect("in time");
 }
 
 #[tokio::test]
 async fn unusable_or_huge_retry_after_values_add_no_pause_or_end_the_budget() {
   let first = Answer(429, "wait", Some("soon".to_owned()));
   let vault = Vault::start(vec![first, answer(200, SECRET)]).await;
-  let start = Instant::now();
-  read(&vault.client().backoff(fast()), &foo()).await.expect("second try");
-  assert!(start.elapsed() < Duration::from_secs(5));
+  // The watchdogs catch a wait of the pause or of the budget; the answers check the
+  // outcome.
+  let client = vault.client().backoff(fast());
+  let soon = tokio::time::timeout(PATIENCE, read(&client, &foo())).await;
+  soon.expect("in time").expect("second try");
   for after in ["3600", "99999999999999999999999"] {
     let first = Answer(429, "wait", Some(after.to_owned()));
     let vault = Vault::start(vec![first, answer(200, SECRET)]).await;
-    let start = Instant::now();
-    let err =
-      read(&vault.client().backoff(Backoff::new()), &foo()).await.expect_err(after);
+    let client = vault.client().backoff(Backoff::new());
+    let late = tokio::time::timeout(PATIENCE, read(&client, &foo())).await;
+    let err = late.expect("in time").expect_err(after);
     assert!(matches!(err, Error::Api { status: 429, .. }), "{after}: {err:?}");
-    assert!(start.elapsed() < Duration::from_secs(5), "{after}");
     assert_eq!(vault.seen().len(), 1, "{after}");
   }
 }
@@ -629,11 +639,12 @@ async fn slow_answers_time_out() {
   let server = Server::start(|_| std::future::pending::<Reply>().boxed()).await;
   // The server stays silent, so short real limits cannot be beaten by an answer.
   let client = test_client(&server.url("/")).timeout(Duration::from_millis(300));
-  let start = Instant::now();
-  let err = read(&client, &foo()).await.expect_err("attempt timeout");
+  let err = tokio::time::timeout(PATIENCE, read(&client, &foo()))
+    .await
+    .expect("in time")
+    .expect_err("attempt timeout");
   assert!(matches!(err, Error::Timeout { what: "vault request", .. }), "{err:?}");
   assert_eq!(err.to_string(), "vault request exceeded 300ms");
-  assert!(start.elapsed() < Duration::from_secs(3));
   let short =
     Timeouts { response_header: Duration::from_millis(300), ..Timeouts::default() };
   let err =
@@ -673,17 +684,30 @@ async fn cancellation_ends_an_attempt_or_a_pause() {
   let err =
     test_client(&server.url("/")).read(&token, &foo()).await.expect_err("canceled");
   assert!(matches!(err, Error::Canceled { last: None }), "{err:?}");
-  let vault = Vault::start(vec![answer(500, "boom")]).await;
+  let vault = Vault::start(vec![Answer(500, "boom", Some("60".to_owned()))]).await;
   let token = CancellationToken::new();
-  let cancel = token.clone();
-  // The failure comes long before the cancellation, which comes long before the pause
-  // ends.
-  tokio::spawn(async move {
-    sleep(Duration::from_secs(2)).await;
-    cancel.cancel();
-  });
-  let pause = Backoff::new().initial(Duration::from_secs(5));
-  let err = vault.client().backoff(pause).read(&token, &foo()).await.expect_err("pause");
+  let log = SharedBuf::default();
+  let budget = fast().max_retries_time(Duration::from_secs(120));
+  let client = vault.client().backoff(budget).stderr(Output::writer(log.clone()));
+  let secret = foo();
+  let reading = client.read(&token, &secret);
+  // The line of the failure is written just before the pause of a minute.
+  let cancel = async {
+    let failed = eventually(|| log.text().contains("==> vault read secret/foo failed"));
+    assert!(failed.await, "no failure line: {}", log.text());
+    token.cancel();
+  };
+  // The line has its own patience inside, the end of the canceled read another one.
+  let (result, ()) =
+    tokio::time::timeout(PATIENCE * 2, async { tokio::join!(reading, cancel) })
+      .await
+      .expect("in time");
+  let err = result.expect_err("pause");
+  // The line announced the pause of a minute before it began, and one request shows that
+  // the cancellation came in it.
+  let text = log.text();
+  assert!(!announced_below(&text, 30.0), "{text}");
+  assert_eq!(vault.seen().len(), 1);
   let Error::Canceled { last: Some(last) } = &err else {
     panic!("canceled with the last failure: {err:?}");
   };

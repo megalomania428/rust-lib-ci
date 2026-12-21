@@ -1,6 +1,7 @@
 //! Release asset downloads against local GitHub and storage servers.
 // cspell:ignore ghted tokio reqwest octet tempfile serde symlink ratelimit
 use super::{Download, Error, Stage, digest, regular};
+use crate::exec::tests::PATIENCE;
 use crate::ghted::tests::{Sequence, Step, fast, test_client};
 use crate::net::tests::{Server, slow, text};
 use crate::tests::{FailingWriter, SharedBuf};
@@ -725,7 +726,7 @@ fn pending_local_dependencies_are_interrupted_by_cancellation() {
       tokio::pin!(future);
       tokio::select! {
         result = &mut future => panic!("completed before pending: {result:?}"),
-        result = tokio::time::timeout(Duration::from_secs(10), async {
+        result = tokio::time::timeout(PATIENCE, async {
           started_rx.await.unwrap();
           pending_rx.await.unwrap();
         }) => result.expect("dependency did not become pending"),
@@ -733,7 +734,7 @@ fn pending_local_dependencies_are_interrupted_by_cancellation() {
       assert!(!token.is_cancelled());
       assert!(future.as_mut().now_or_never().is_none());
       token.cancel();
-      let result = tokio::time::timeout(Duration::from_secs(10), &mut future)
+      let result = tokio::time::timeout(PATIENCE, &mut future)
         .await
         .expect("cancellation did not interrupt the dependency");
       assert!(matches!(result, Err(Error::Canceled(_))));
@@ -741,7 +742,8 @@ fn pending_local_dependencies_are_interrupted_by_cancellation() {
       seq.check();
       drop(release);
       let handle = handle.lock().unwrap().take().unwrap();
-      handle.await.unwrap();
+      let finished = tokio::time::timeout(PATIENCE, handle).await;
+      finished.expect("fixture task hangs").unwrap();
     });
   }
 }

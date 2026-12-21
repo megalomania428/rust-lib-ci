@@ -12,6 +12,7 @@ use super::{
   DEFAULT_BACKOFF_STEP_ATTEMPTS, DEFAULT_MAX_RETRIES_TIME, Error, Failure, Retry, wait,
 };
 use crate::Output;
+use crate::exec::tests::PATIENCE;
 use crate::tests::{FailingWriter, SharedBuf};
 
 const MS: Duration = Duration::from_millis(1);
@@ -527,10 +528,11 @@ async fn run_cancel_while_waiting_for_the_hook_lock_skips_log_without_hook() {
       scripted_observed(&retry, &token, &[Step::Retry("transient")], &mut observe).await
     }
   });
-  attempted_rx.recv().expect("the attempt starts");
+  attempted_rx.recv_timeout(PATIENCE).expect("the attempt starts");
   token.cancel();
   drop(lock);
-  let (result, calls) = run.await.expect("run does not panic");
+  let finished = tokio::time::timeout(PATIENCE, run).await;
+  let (result, calls) = finished.expect("run hangs").expect("run does not panic");
   assert!(matches!(result, Err(Error::Canceled { last: Some("transient") })));
   assert_eq!(calls, 1);
   assert_eq!(buf.text(), "");
@@ -548,8 +550,9 @@ async fn run_cancel_while_another_run_holds_the_hook_skips_hook_and_log() {
     move || {
       hooks.fetch_add(1, Ordering::SeqCst);
       entered_tx.send(()).expect("test waits for it");
-      // Dropping the sender releases every call, so a regression cannot hang here.
-      let _ = release_rx.recv();
+      // Dropping the sender releases every call; a lost release fails the first run.
+      let released = release_rx.recv_timeout(PATIENCE);
+      assert!(!matches!(released, Err(mpsc::RecvTimeoutError::Timeout)), "no release");
     }
   }));
   let (first_token, second_token) = (CancellationToken::new(), CancellationToken::new());
@@ -560,7 +563,7 @@ async fn run_cancel_while_another_run_holds_the_hook_skips_hook_and_log() {
       scripted(&retry, &token, &steps).await
     }
   });
-  entered_rx.recv().expect("the first hook starts");
+  entered_rx.recv_timeout(PATIENCE).expect("the first hook starts");
   let second = tokio::spawn({
     let (retry, token) = (Arc::clone(&retry), second_token.clone());
     async move {
@@ -568,11 +571,14 @@ async fn run_cancel_while_another_run_holds_the_hook_skips_hook_and_log() {
       scripted_observed(&retry, &token, &[Step::Retry("second")], &mut observe).await
     }
   });
-  attempted_rx.recv().expect("the second attempt starts");
+  attempted_rx.recv_timeout(PATIENCE).expect("the second attempt starts");
   second_token.cancel();
   drop(release_tx);
-  let (first_result, _) = first.await.expect("first run does not panic");
-  let (second_result, second_calls) = second.await.expect("second run does not panic");
+  let finished = tokio::time::timeout(PATIENCE, first).await;
+  let (first_result, _) = finished.expect("first run hangs").expect("first run panicked");
+  let finished = tokio::time::timeout(PATIENCE, second).await;
+  let (second_result, second_calls) =
+    finished.expect("second run hangs").expect("second run panicked");
   assert!(matches!(first_result, Ok(1)));
   assert!(matches!(second_result, Err(Error::Canceled { last: Some("second") })));
   assert_eq!(second_calls, 1);

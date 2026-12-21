@@ -9,14 +9,16 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 use super::{Error, Patches};
 use crate::Output;
-use crate::exec::{self, tests::script};
+use crate::exec::{
+  self,
+  tests::{PATIENCE, Release, eventually, hold, script},
+};
 use crate::tests::{FailingWriter, SharedBuf};
 
 /// Body of a fake `patch` that prints its arguments and writes `stderr` to its
@@ -160,9 +162,11 @@ async fn canceled_token_stops_before_and_between_patches() {
   let first = write(&dir, "01.patch", "");
   write(&dir, "02.patch", "");
   let started = root.path().join("started");
+  let release = Release(root.path().join("release"));
   let body = format!(
-    "if [[ \"$7\" == *02.patch ]]; then : > '{}'; exec sleep 30; fi",
-    started.display()
+    "if [[ \"$7\" == *02.patch ]]; then : > '{}'; {}; fi",
+    started.display(),
+    hold(&release.0)
   );
   let program = script(root.path(), "patch", &body);
   let token = CancellationToken::new();
@@ -176,16 +180,14 @@ async fn canceled_token_stops_before_and_between_patches() {
   let run =
     Patches::new("tree", [&dir]).program(&program).stdout(Output::Null).run(&token);
   let cancel = async {
-    for _ in 0..1000 {
-      if started.exists() {
-        token.cancel();
-        return;
-      }
-      tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the second patch did not start");
+    assert!(eventually(|| started.exists()).await, "the second patch did not start");
+    token.cancel();
   };
-  let (result, ()) = tokio::join!(run, cancel);
+  // The start has its own patience inside, the end of the canceled run another one.
+  let (result, ()) =
+    tokio::time::timeout(PATIENCE * 2, async { tokio::join!(run, cancel) })
+      .await
+      .expect("the canceled run ends");
   assert!(
     matches!(&result, Err(Error::Canceled { applied }) if *applied == [first.clone()]),
     "{result:?}"

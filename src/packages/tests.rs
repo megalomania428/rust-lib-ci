@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use tempfile::TempDir;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -20,7 +21,7 @@ use super::{
   APT_LOCK_PATH_ENV, DEFAULT_APT_LOCK_PATH, DEFAULT_STATUS_FILE, Ensure, Error,
   followed_metadata, installed, lock, lock_path, open_lock, path_metadata,
 };
-use crate::exec::tests::script;
+use crate::exec::tests::{PATIENCE, Release, eventually, hold, script};
 use crate::tests::{FailingWriter, SharedBuf};
 use crate::{Output, exec};
 
@@ -283,18 +284,22 @@ async fn failing_commands_are_reported() {
 #[tokio::test]
 async fn cancellation_stops_a_running_command() {
   let host = Host::new();
-  let sudo = script(host.dir.path(), "sudo-slow", "sleep 30");
+  let started = host.path("started");
+  let release = Release(host.path("release"));
+  let body = format!(": > '{}'\n{}", started.display(), hold(&release.0));
+  let sudo = script(host.dir.path(), "sudo-slow", &body);
   let token = CancellationToken::new();
-  let cancel = token.clone();
-  tokio::spawn(async move {
-    sleep(Duration::from_millis(200)).await;
-    cancel.cancel();
-  });
   let run = host.ensure(&["missing-pkg"]).sudo(sudo).run(&token);
-  let err = tokio::time::timeout(Duration::from_secs(10), run)
-    .await
-    .expect("in time")
-    .expect_err("canceled");
+  let cancel = async {
+    assert!(eventually(|| started.exists()).await, "sudo did not start");
+    token.cancel();
+  };
+  // The start has its own patience inside, the end of the canceled run another one.
+  let (result, ()) =
+    tokio::time::timeout(PATIENCE * 2, async { tokio::join!(run, cancel) })
+      .await
+      .expect("in time");
+  let err = result.expect_err("canceled");
   assert!(matches!(err, Error::Canceled), "{err:?}");
   assert_eq!(err.to_string(), "apt install canceled");
 }
@@ -436,16 +441,18 @@ async fn a_second_caller_waits_for_the_lock() {
   let host = Host::new();
   let path = host.path("apt.lock");
   let token = CancellationToken::new();
-  let first = lock(&token, &path, File::try_lock).await.expect("first");
-  let second = {
-    let (token, path) = (token.clone(), path.clone());
-    tokio::spawn(async move { lock(&token, &path, File::try_lock).await })
-  };
-  sleep(Duration::from_millis(300)).await;
-  assert!(!second.is_finished());
+  let first = tokio::time::timeout(PATIENCE, lock(&token, &path, File::try_lock))
+    .await
+    .expect("the first lock hangs")
+    .expect("first");
+  let mut second = std::pin::pin!(lock(&token, &path, File::try_lock));
+  // The first poll tries the lock before it can wait, so a pending poll is a refusal.
+  assert!(second.as_mut().now_or_never().is_none(), "the second caller waits");
   drop(first);
-  let waited = tokio::time::timeout(Duration::from_secs(10), second).await;
-  waited.expect("in time").expect("joined").expect("second");
+  // A start of a program in a parallel test holds a copy of the descriptor until its
+  // exec, and under load such a start stalls for longer than PATIENCE.
+  let waited = tokio::time::timeout(PATIENCE * 2, second).await;
+  waited.expect("in time").expect("second");
 }
 
 // The status may change while waiting for the lock, so it is read again under it.
@@ -453,21 +460,26 @@ async fn a_second_caller_waits_for_the_lock() {
 async fn the_status_is_read_again_under_the_lock() {
   let host = Host::new();
   let (lock_file, status) = (host.path("apt.lock"), host.path("status"));
-  let held =
-    lock(&CancellationToken::new(), &lock_file, File::try_lock).await.expect("held");
+  let held = tokio::time::timeout(
+    PATIENCE,
+    lock(&CancellationToken::new(), &lock_file, File::try_lock),
+  )
+  .await
+  .expect("the first lock hangs")
+  .expect("held");
   let out = SharedBuf::default();
   let token = CancellationToken::new();
   let ensure = host.ensure(&["missing-pkg"]).sudo(host.sudo(0));
   let run = ensure.stdout(Output::writer(out.clone())).run(&token);
   let change = async {
-    while !out.text().contains("install") {
-      sleep(Duration::from_millis(10)).await;
-    }
+    assert!(eventually(|| out.text().contains("install")).await, "no install line");
     fs::remove_file(&status).expect("status is removed");
     drop(held);
   };
+  // The line has its own patience inside; the run after the release gets twice as
+  // much, since a copy of the descriptor in a parallel test delays the release.
   let (result, ()) =
-    tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, change) })
+    tokio::time::timeout(PATIENCE * 3, async { tokio::join!(run, change) })
       .await
       .expect("in time");
   let err = result.expect_err("status is gone");
@@ -623,10 +635,8 @@ fn a_named_pipe_is_not_a_lock_file() {
     );
     sender.send(result.map(drop)).expect("the test waits");
   });
-  let err = receiver
-    .recv_timeout(Duration::from_secs(5))
-    .expect("the open does not hang")
-    .expect_err("a pipe");
+  let err =
+    receiver.recv_timeout(PATIENCE).expect("the open does not hang").expect_err("a pipe");
   assert_eq!(err.to_string(), "not a regular file");
   assert_mode_kept(&path, 0o600);
 }

@@ -108,12 +108,10 @@ struct LateReader {
 
 impl Read for LateReader {
   fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-    // Ten seconds of real time end a test whose program never closes its input.
-    for _ in 0..1000 {
-      if self.closed.exists() {
-        break;
-      }
-      std::thread::sleep(Duration::from_millis(10));
+    // The patience ends a test whose program never closes its input, and the error fails
+    // it.
+    if !eventually_blocking(|| self.closed.exists()) {
+      return Err(io::Error::other("the program did not close its input"));
     }
     buf.fill(b'x');
     Ok(buf.len())
@@ -129,18 +127,81 @@ impl Drop for LateReader {
 /// Command, its name and the check of its error for table tests.
 type Case = (&'static str, Command, fn(&Error) -> bool);
 
-/// Body of a fake program that publishes its PID into the file given as `$1`.
-const PUBLISH_PID: &str = "echo $$ > \"$1.tmp\"\nmv \"$1.tmp\" \"$1\"";
+/// Body of a fake program that publishes its PID into the file given as `$1`. It starts
+/// no program: an `mv` that no other test runs once took 36 s on a loaded host.
+const PUBLISH_PID: &str = "echo $$ > \"$1\"";
 
-/// Waits for up to ten seconds until a fake program publishes its PID into `path`.
-async fn wait_for_pid(path: &Path) -> i32 {
-  for _ in 0..1000 {
-    if let Ok(text) = fs::read_to_string(path) {
-      return text.trim().parse().expect("the file holds a PID");
+/// Real time a test waits for an event of a socket, a program, a file or a lock. It only
+/// catches a hang, so it stays far above the time of the event on a loaded host.
+pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
+
+// jscpd:ignore-start
+/// Checks `ready` every 10 ms for up to [`PATIENCE`] of real time, also under paused
+/// tokio time, and returns whether it came true in time.
+pub(crate) async fn eventually(mut ready: impl FnMut() -> bool) -> bool {
+  let deadline = std::time::Instant::now() + PATIENCE;
+  loop {
+    let found = ready();
+    // A check that ends after the deadline fails, whatever it found.
+    if std::time::Instant::now() >= deadline {
+      return false;
+    }
+    if found {
+      return true;
     }
     tokio::time::sleep(Duration::from_millis(10)).await;
   }
-  panic!("no PID in {}", path.display());
+}
+
+/// [`eventually`] for code that runs outside the runtime and may block its thread.
+pub(crate) fn eventually_blocking(mut ready: impl FnMut() -> bool) -> bool {
+  let deadline = std::time::Instant::now() + PATIENCE;
+  loop {
+    let found = ready();
+    // A check that ends after the deadline fails, whatever it found.
+    if std::time::Instant::now() >= deadline {
+      return false;
+    }
+    if found {
+      return true;
+    }
+    std::thread::sleep(Duration::from_millis(10));
+  }
+}
+// jscpd:ignore-end
+
+/// Bash line that keeps a fake program alive until `release` exists. The program ends by
+/// the event of its test, not by a timer that could beat that event; two minutes of real
+/// time end a program whose test died before it created the file, however slow the host
+/// makes each poll.
+pub(crate) fn hold(release: &Path) -> String {
+  format!(
+    "while ((SECONDS < 120)); do [[ -e '{}' ]] && exit 0; sleep 0.1; done; exit 1",
+    release.display()
+  )
+}
+
+/// Creates its file when dropped, so programs held by [`hold`] end with their test, even
+/// when it panics.
+pub(crate) struct Release(pub(crate) PathBuf);
+
+impl Drop for Release {
+  fn drop(&mut self) {
+    let _ = fs::write(&self.0, "");
+  }
+}
+
+/// Waits until a fake program publishes its PID into `path`, with the final newline.
+async fn wait_for_pid(path: &Path) -> i32 {
+  let mut text = None;
+  let found = eventually(|| {
+    text = fs::read_to_string(path).ok().filter(|text| text.ends_with('\n'));
+    text.is_some()
+  })
+  .await;
+  let text =
+    text.filter(|_| found).unwrap_or_else(|| panic!("no PID in {}", path.display()));
+  text.trim().parse().expect("the file holds a PID")
 }
 
 /// Whether the process is gone or a zombie right now.
@@ -151,15 +212,9 @@ fn gone(pid: i32) -> bool {
   stat.rsplit_once(") ").is_some_and(|(_, state)| state.starts_with('Z'))
 }
 
-/// Whether the process is gone or a zombie within ten seconds.
+/// Whether the process is gone or a zombie within [`PATIENCE`].
 async fn finished(pid: i32) -> bool {
-  for _ in 0..1000 {
-    if gone(pid) {
-      return true;
-    }
-    tokio::time::sleep(Duration::from_millis(10)).await;
-  }
-  false
+  eventually(|| gone(pid)).await
 }
 
 #[tokio::test]
@@ -379,24 +434,20 @@ async fn stdin_reader_survives_interrupts_and_unread_input() {
 #[tokio::test]
 async fn a_failed_write_of_unread_input_ends_the_feeding() {
   let dir = TempDir::new().expect("temp dir");
-  let body = concat!(
-    "exec 0<&-\n",
-    ": > \"$1\"\n",
-    "for _ in {1..1000}; do\n",
-    "  [[ -e \"$2\" ]] && exit 0\n",
-    "  sleep 0.01\n",
-    "done\n",
-    "exit 1",
-  );
-  let program = script(dir.path(), "closes-input", body);
   let (closed, release) = (dir.path().join("closed"), dir.path().join("release"));
+  let body = format!("exec 0<&-\n: > \"$1\"\n{}", hold(&release));
+  let program = script(dir.path(), "closes-input", &body);
   let reader = LateReader { closed: closed.clone(), release: release.clone() };
-  Command::new(&program)
-    .args([&closed, &release])
-    .stdin(Stdin::reader(reader))
-    .run(&CancellationToken::new())
-    .await
-    .expect("unread input is not a failure");
+  // The reader has its own patience inside, the end of the program another one.
+  let run = tokio::time::timeout(
+    PATIENCE * 2,
+    Command::new(&program)
+      .args([&closed, &release])
+      .stdin(Stdin::reader(reader))
+      .run(&CancellationToken::new()),
+  )
+  .await;
+  run.expect("in time").expect("unread input is not a failure");
 }
 
 #[tokio::test]
@@ -418,7 +469,7 @@ async fn run_does_not_wait_for_a_blocked_stdin_reader() {
     .args(["-c", "true"])
     .stdin(Stdin::reader(BlockingReader(blocked)))
     .run(&token);
-  tokio::time::timeout(Duration::from_secs(10), run)
+  tokio::time::timeout(PATIENCE, run)
     .await
     .expect("a blocked reader does not hold the command")
     .expect("the command succeeds");
@@ -430,10 +481,11 @@ async fn cancel_kills_the_program_without_waiting_for_its_children() {
   let dir = TempDir::new().expect("temp dir");
   let pid_file = dir.path().join("pid");
   let child_file = dir.path().join("child");
+  let release = Release(dir.path().join("release"));
   let program = script(
     dir.path(),
     "command",
-    &format!("sleep 30 &\necho $! > \"$2\"\n{PUBLISH_PID}\nwait"),
+    &format!("({}) &\necho $! > \"$2\"\n{PUBLISH_PID}\nwait", hold(&release.0)),
   );
   let token = CancellationToken::new();
   let run = Command::new(&program)
@@ -446,7 +498,8 @@ async fn cancel_kills_the_program_without_waiting_for_its_children() {
     pid
   };
   let both = async { tokio::join!(run, cancel) };
-  let (result, pid) = tokio::time::timeout(Duration::from_secs(10), both)
+  // The PID has its own patience inside, the end of the canceled command another one.
+  let (result, pid) = tokio::time::timeout(PATIENCE * 2, both)
     .await
     .expect("cancel does not wait for the output of children");
   let child: i32 = fs::read_to_string(&child_file)
@@ -465,11 +518,15 @@ async fn cancel_kills_the_program_without_waiting_for_its_children() {
   assert!(child_alive, "only the program itself is killed");
 }
 
+// jscpd:ignore-start
 #[tokio::test]
 async fn dropping_the_future_kills_the_program() {
   let dir = TempDir::new().expect("temp dir");
   let pid_file = dir.path().join("pid");
-  let program = script(dir.path(), "command", &format!("{PUBLISH_PID}\nexec sleep 30"));
+  let release = Release(dir.path().join("release"));
+  let program =
+    script(dir.path(), "command", &format!("{PUBLISH_PID}\n{}", hold(&release.0)));
+  // jscpd:ignore-end
   let token = CancellationToken::new();
   let mut run = Box::pin(Command::new(&program).args([&pid_file]).run(&token));
   let pid = tokio::select! {
@@ -1091,29 +1148,35 @@ async fn shared_stdout_into_a_full_nonblocking_pipe_keeps_the_order() {
   assert!(bytes[head..] == expected[..], "the pipe holds more or less than accepted");
 }
 
+// jscpd:ignore-start
 #[tokio::test]
 async fn failed_reader_thread_ends_the_command_and_kills_the_program() {
   let dir = TempDir::new().expect("temp dir");
   let pid_file = dir.path().join("pid");
-  let program = script(dir.path(), "command", &format!("{PUBLISH_PID}\nexec sleep 30"));
+  let release = Release(dir.path().join("release"));
+  let program =
+    script(dir.path(), "command", &format!("{PUBLISH_PID}\n{}", hold(&release.0)));
+  // jscpd:ignore-end
   let pid = AtomicI32::new(0);
   // The program must be alive when the start of the thread fails.
   let refuse = |_: Box<dyn FnOnce() + Send>| {
-    for _ in 0..1000 {
-      if let Ok(text) = fs::read_to_string(&pid_file) {
-        pid.store(text.trim().parse().expect("the file holds a PID"), Ordering::SeqCst);
-        return Err(io::Error::other("no threads"));
-      }
-      std::thread::sleep(Duration::from_millis(10));
-    }
-    panic!("no PID in {}", pid_file.display());
+    let mut text = None;
+    let found = eventually_blocking(|| {
+      text = fs::read_to_string(&pid_file).ok().filter(|text| text.ends_with('\n'));
+      text.is_some()
+    });
+    let text = text.filter(|_| found);
+    let text = text.unwrap_or_else(|| panic!("no PID in {}", pid_file.display()));
+    pid.store(text.trim().parse().expect("the file holds a PID"), Ordering::SeqCst);
+    Err(io::Error::other("no threads"))
   };
   let token = CancellationToken::new();
   let run = Command::new(&program)
     .args([&pid_file])
     .stdin(Stdin::reader(Cursor::new("input")))
     .execute(&token, false, &refuse);
-  let error = tokio::time::timeout(Duration::from_secs(10), run)
+  // The callback waits for the PID with its own patience before the command can end.
+  let error = tokio::time::timeout(PATIENCE * 2, run)
     .await
     .expect("the command ends at once")
     .expect_err("the thread does not start");

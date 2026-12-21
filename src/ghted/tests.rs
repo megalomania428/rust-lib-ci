@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_util::FutureExt;
+use futures_util::future::join_all;
 use futures_util::stream::{self, StreamExt};
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -31,6 +32,7 @@ use super::{
   DEFAULT_UPLOAD_URL, ERROR_BODY_LIMIT, Error, FromJson, Payload, Release, Reply, Result,
   Tag, next_link, rate_limit, valid_segment,
 };
+use crate::exec::tests::{PATIENCE, eventually};
 use crate::net::tests::{Reply as Response, Server, slow, text};
 use crate::net::{self, Proxy, Timeouts};
 use crate::retry::Backoff;
@@ -331,15 +333,6 @@ fn api(status: u16, message: &str) -> String {
 
 fn call_with(method: Method, url: Url, payload: Payload, read: bool) -> Call {
   Call { method, url, accept: ACCEPT_JSON, payload, read }
-}
-
-/// Spawns a task that cancels the token after `after`.
-fn cancel_after(token: &CancellationToken, after: Duration) {
-  let token = token.clone();
-  tokio::spawn(async move {
-    sleep(after).await;
-    token.cancel();
-  });
 }
 
 #[test]
@@ -841,14 +834,15 @@ async fn release_failures_follow_the_retry_rules() {
   let seq = Sequence::start(server_errors).await;
   let client = test_client(&seq.url("/")).backoff(short());
   let session = client.session().expect("settings are valid");
-  let start = Instant::now();
-  let result = session.release(&CancellationToken::new(), Tag::Latest).await;
+  // The 5 ms of pauses leave real time to the requests; the watchdog only catches a hang,
+  // and the calls show the retries.
+  let token = CancellationToken::new();
+  let release = session.release(&token, Tag::Latest);
+  let result = tokio::time::timeout(PATIENCE, release).await.expect("in time");
   assert!(
     matches!(&result, Err(Error::Api { status: 500, message }) if message == "boom")
   );
-  // Real time adds the requests to the 5 ms of pauses, so the bound only rules out a
-  // wait of the default backoff.
-  assert!(seq.calls() > 2 && start.elapsed() < Duration::from_secs(5));
+  assert!(seq.calls() > 2);
 }
 
 #[tokio::test]
@@ -1277,14 +1271,14 @@ async fn a_post_repeats_when_the_request_never_left() {
   let call =
     call_with(Method::POST, refused.join("/x").expect("joins"), Payload::Empty, true);
   let start = Instant::now();
-  let err = run(&client, call).await.err().expect("nobody listens");
+  let result = tokio::time::timeout(PATIENCE, run(&client, call)).await.expect("in time");
   let elapsed = start.elapsed();
+  let err = result.err().expect("nobody listens");
   assert!(matches!(err, Error::Http(_)), "{err}");
   let text = log.text();
   let repeats = text.matches("==> GitHub POST failed").count();
   assert!(repeats > 2, "{repeats} repeats: {text}");
   assert!(elapsed >= Duration::from_millis(20), "{elapsed:?}");
-  assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
 }
 
 type Finished = Arc<Mutex<Vec<String>>>;
@@ -1470,15 +1464,39 @@ async fn canceling_in_the_middle_of_a_retry_attempt_gives_no_last_failure() {
 
 #[tokio::test]
 async fn canceling_the_read_of_a_get_body_gives_no_retry() {
-  let server =
-    Server::start(|_| async { slow(200, None, Duration::from_secs(1)) }.boxed()).await;
-  let client = test_client(&server.url("/")).backoff(fast());
   let token = CancellationToken::new();
-  // Two seconds leave a loaded host room to deliver the headers and start the read of
-  // the body; a cancellation in either phase must end the call without a retry.
-  cancel_after(&token, Duration::from_secs(2));
+  let cancel = token.clone();
+  // The first chunk is far larger than the buffers of hyper and the sockets together,
+  // so the server is asked for the next one only after the client has read most of the
+  // chunk. That needs the headers, hence the cancellation comes in the read of the body
+  // however slow the host is.
+  let server = Server::start(move |_| {
+    let cancel = cancel.clone();
+    async move {
+      let body = stream::unfold(0_usize, move |sent| {
+        let cancel = cancel.clone();
+        async move {
+          if sent > 0 {
+            cancel.cancel();
+            sleep(Duration::from_secs(10)).await;
+          }
+          let chunk = Bytes::from(vec![0_u8; 32 << 20]);
+          Some((Ok::<_, Infallible>(Frame::data(chunk)), sent + 1))
+        }
+      });
+      hyper::Response::builder()
+        .status(200)
+        .body(BodyExt::boxed_unsync(StreamBody::new(body)))
+        .expect("reply builds")
+    }
+    .boxed()
+  })
+  .await;
+  let client = test_client(&server.url("/")).backoff(fast());
   let session = client.session().expect("settings are valid");
-  let err = session.send(&token, Call::get(server.url(LATEST))).await.err();
+  let sent =
+    tokio::time::timeout(PATIENCE, session.send(&token, Call::get(server.url(LATEST))));
+  let err = sent.await.expect("the call hangs").err();
   assert!(matches!(err, Some(Error::Canceled { last: None })), "{err:?}");
   assert_eq!(server.accepted(), 1);
 }
@@ -1610,10 +1628,10 @@ async fn a_pause_beyond_the_budget_is_not_waited() {
     ])
     .await;
     let client = test_client(&seq.url("/")).backoff(Backoff::new());
-    let start = Instant::now();
-    let err = get(&client, seq.url(LATEST)).await.err().expect("the budget is out");
+    // The watchdog catches a wait of the pause; one request shows that none was waited.
+    let result = tokio::time::timeout(PATIENCE, get(&client, seq.url(LATEST))).await;
+    let err = result.expect("in time").err().expect("the budget is out");
     assert!(matches!(err, Error::Api { status: 429, .. }), "{name}: {err}");
-    assert!(start.elapsed() < Duration::from_secs(5), "{name}");
     assert_eq!(seq.calls(), 1, "{name}");
     seq.check();
   }
@@ -1625,13 +1643,29 @@ async fn canceling_a_pause_keeps_the_last_failure() {
     Step::new("GET", LATEST, 429, "wait").header("Retry-After", "60"),
   ])
   .await;
-  let client = test_client(&seq.url("/")).backoff(Backoff::new());
+  let log = SharedBuf::default();
+  let client = test_client(&seq.url("/"))
+    .backoff(Backoff::new())
+    .stderr(Output::writer(log.clone()));
   let token = CancellationToken::new();
-  // Long enough for the failure to come in, far shorter than the pause of a minute.
-  cancel_after(&token, Duration::from_secs(2));
   let session = client.session().expect("settings are valid");
-  let err =
-    session.send(&token, Call::get(seq.url(LATEST))).await.err().expect("canceled");
+  let send = session.send(&token, Call::get(seq.url(LATEST)));
+  // The line of the failure is written just before the pause of a minute.
+  let cancel = async {
+    let failed = eventually(|| log.text().contains("==> GitHub GET failed"));
+    assert!(failed.await, "no failure line: {}", log.text());
+    token.cancel();
+  };
+  // The line has its own patience inside, the end of the canceled send another one.
+  let (result, ()) =
+    tokio::time::timeout(PATIENCE * 2, async { tokio::join!(send, cancel) })
+      .await
+      .expect("in time");
+  let err = result.err().expect("canceled");
+  // The line announced the pause of a minute before it began; the sequence checks below
+  // that no request followed.
+  let text = log.text();
+  assert!(!announced_below(&text, 30.0), "{text}");
   let Error::Canceled { last: Some(last) } = &err else {
     panic!("want the cancellation with the last failure, got {err}");
   };
@@ -1642,31 +1676,26 @@ async fn canceling_a_pause_keeps_the_last_failure() {
 
 #[tokio::test]
 async fn a_pause_is_counted_from_the_end_of_the_error_body() {
-  // The error body takes 5 s. A pause given as a moment ends 7 s after the start, a
-  // pause of seconds 3 s after the server wrote the last chunk, however long the host
-  // delayed the body.
-  let date = httpdate::fmt_http_date(now() + Duration::from_secs(7));
-  let reset = (NOW_SECS + 7).to_string();
-  // Counted from the headers, a pause of seconds ends with the body and the retry comes
-  // 3 s early; a moment measured at the headers but waited after the body comes 5 s late.
+  // The error body takes 10 s, and the clock of the client starts with the first
+  // request. A pause given as a moment ends 12 s after that request, so the client
+  // announces at most 2 s, and a loaded host only shortens it; measured at the headers
+  // it would announce 12 s less the delay of the headers, which stays far above 7 s, and
+  // the retry would come after 21 s.
+  const PAUSE: Duration = Duration::from_secs(40);
+  let date = httpdate::fmt_http_date(now() + Duration::from_secs(12));
+  let reset = (NOW_SECS + 12).to_string();
   let tests = [
     (
       "reset",
       403,
       vec![("x-ratelimit-remaining", "0".to_owned()), ("x-ratelimit-reset", reset)],
       false,
-      secs(7)..secs(11),
     ),
-    ("date", 429, vec![("retry-after", date)], false, secs(7)..secs(11)),
-    (
-      "seconds",
-      429,
-      vec![("retry-after", "3".to_owned())],
-      true,
-      secs(3)..Duration::from_millis(5500),
-    ),
+    ("date", 429, vec![("retry-after", date)], false),
+    ("seconds", 429, vec![("retry-after", PAUSE.as_secs().to_string())], true),
   ];
-  for (name, status, headers, from_body_end, window) in tests {
+  // The cases run at once, so the long pauses cost the time of one.
+  let cases = tests.map(|(name, status, headers, from_body_end)| async move {
     let arrivals = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&arrivals);
     let body_end = Arc::new(Mutex::new(None));
@@ -1686,7 +1715,7 @@ async fn a_pause_is_counted_from_the_end_of_the_error_body() {
         let body = stream::unfold(0_usize, move |sent| {
           let ended = Arc::clone(&ended);
           async move {
-            if sent == 5 {
+            if sent == 10 {
               *ended.lock().expect("end lock") = Some(Instant::now());
               return None;
             }
@@ -1707,21 +1736,47 @@ async fn a_pause_is_counted_from_the_end_of_the_error_body() {
       .boxed()
     })
     .await;
-    let start = Instant::now();
+    let log = SharedBuf::default();
+    let clock = Arc::clone(&arrivals);
     let client = test_client(&server.url("/"))
-      .backoff(fast().max_retries_time(secs(8)))
-      .clock(move || now() + start.elapsed());
+      .backoff(fast().max_retries_time(if from_body_end { PAUSE * 5 } else { secs(30) }))
+      .stderr(Output::writer(log.clone()))
+      .clock(move || {
+        let first = clock.lock().expect("arrivals lock").first().copied();
+        now() + first.map_or(Duration::ZERO, |at| at.elapsed())
+      });
     get(&client, server.url(LATEST)).await.expect("the second try fits the budget");
     let arrivals = arrivals.lock().expect("arrivals lock").clone();
-    let from = if from_body_end {
-      body_end.lock().expect("end lock").expect("the body ended")
-    } else {
-      start
-    };
-    let waited = arrivals[1] - from;
     assert_eq!(arrivals.len(), 2, "{name}");
-    assert!(window.contains(&waited), "{name}: {waited:?}");
-  }
+    if from_body_end {
+      let end = body_end.lock().expect("end lock").expect("the body ended");
+      let (body, waited) = (end - arrivals[0], arrivals[1] - end);
+      // A pause counted from the headers ends `body` before the right moment; one waited
+      // from the headers and again after the body, `PAUSE - body` after the right one.
+      // The window keeps 9 s from both, as long as the body is not too long.
+      let longest = secs(PAUSE.as_secs() - 18);
+      assert!(body <= longest, "{name}: the body took {body:?}, over {longest:?}");
+      assert!((PAUSE..PAUSE + secs(9)).contains(&waited), "{name}: {waited:?}");
+    } else {
+      let waited = arrivals[1] - arrivals[0];
+      assert!((secs(12)..secs(21)).contains(&waited), "{name}: {waited:?}");
+      let text = log.text();
+      assert!(announced_below(&text, 7.0), "{name}: {text}");
+    }
+  });
+  // Ten times the longest case, the body and the pause: a hang, not a slow host.
+  let nominal = secs(10) + PAUSE;
+  tokio::time::timeout(nominal * 10, join_all(cases)).await.expect("in time");
+}
+
+/// Whether the pause that the retry line in `log` announces is below `limit` seconds.
+pub(crate) fn announced_below(log: &str, limit: f64) -> bool {
+  let (_, rest) = log.split_once(", sleep ").expect("a retry line");
+  let (pause, _) = rest.split_once(',').expect("the pause ends with a comma");
+  // Debug shows a duration of a second or more in seconds and a shorter one in "ms",
+  // "µs" or "ns", which do not parse here.
+  let seconds = pause.strip_suffix('s').and_then(|value| value.parse::<f64>().ok());
+  seconds.is_none_or(|seconds| seconds < limit)
 }
 
 type LinkCase<'a> = (&'a str, &'a [&'a [u8]], Option<&'a str>);

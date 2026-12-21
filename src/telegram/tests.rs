@@ -22,6 +22,7 @@ use super::{
   Client, DESCRIPTION_LIMIT, Error, RESPONSE_LIMIT, RichPost, multipart, pause,
 };
 use crate::Output;
+use crate::exec::tests::PATIENCE;
 use crate::ghted::tests::{fast, no_retries, raw_server};
 use crate::net::tests::{Server, refused_url, slow, text};
 use crate::net::{self, Proxy, Timeouts};
@@ -256,8 +257,7 @@ async fn fifo_without_writer() {
   let http = net::api_client_with(&bot.timeouts, Proxy::Direct).unwrap();
   let url = bot.endpoint().unwrap();
   let rich = post().documents([&name]);
-  let result =
-    tokio::time::timeout(Duration::from_secs(3), bot.attempt(&http, &url, &rich)).await;
+  let result = tokio::time::timeout(PATIENCE, bot.attempt(&http, &url, &rich)).await;
   if result.is_err() {
     // Release even a regressed blocking open before the runtime shuts down.
     let _writer = fs::OpenOptions::new().read(true).write(true).open(name).unwrap();

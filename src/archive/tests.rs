@@ -8,14 +8,13 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 use super::{Error, SevenZip, TarXz};
 use crate::Output;
-use crate::exec::tests::script;
+use crate::exec::tests::{PATIENCE, Release, eventually, hold, script};
 use crate::exec::{self, Command};
 use crate::tests::SharedBuf;
 
@@ -159,24 +158,23 @@ async fn seven_zip_runs_program_given_by_relative_path() {
 async fn cancel_while_running_removes_partial_file() {
   let (dir, source, output) = fixture();
   let marker = dir.path().join("started");
+  let release = Release(dir.path().join("release"));
   let program = script(
     dir.path(),
     "tar",
-    &format!(": > \"$5\"\n: > '{}'\nexec sleep 30", marker.display()),
+    &format!(": > \"$5\"\n: > '{}'\n{}", marker.display(), hold(&release.0)),
   );
   let token = CancellationToken::new();
   let run = TarXz::new(&source, &output).program(&program).run(&token);
   let cancel = async {
-    for _ in 0..1000 {
-      if marker.exists() {
-        token.cancel();
-        return;
-      }
-      tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the program did not start");
+    assert!(eventually(|| marker.exists()).await, "the program did not start");
+    token.cancel();
   };
-  let (result, ()) = tokio::join!(run, cancel);
+  // The start has its own patience inside, the end of the canceled run another one.
+  let (result, ()) =
+    tokio::time::timeout(PATIENCE * 2, async { tokio::join!(run, cancel) })
+      .await
+      .expect("the canceled run ends");
   assert!(matches!(result, Err(Error::Canceled)), "{result:?}");
   assert!(!dir.path().join(".archive.part").exists());
   assert_eq!(read(&output), "old archive");
