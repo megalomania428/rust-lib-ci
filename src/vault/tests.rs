@@ -395,25 +395,28 @@ async fn other_failure_statuses_are_not_repeated() {
 
 #[tokio::test]
 async fn retry_after_pauses_the_retry() {
-  let date = httpdate::fmt_http_date(now() + Duration::from_secs(10));
-  let cases = [(408, "10".to_owned()), (429, "10".to_owned()), (503, date)];
-  // The cases run at once, so the long pauses cost the time of one.
+  let date = httpdate::fmt_http_date(now() + Duration::from_secs(1));
+  let cases = [(408, "1".to_owned()), (429, "1".to_owned()), (503, date)];
+  // The cases run at once, so the pauses cost the time of one.
   let cases = cases.map(|(status, after)| async move {
     let first = Answer(status, "wait", Some(after.clone()));
     let vault = Vault::start(vec![first, answer(200, SECRET)]).await;
-    let client = vault.client().backoff(fast().max_retries_time(Duration::from_secs(15)));
+    let log = SharedBuf::default();
+    let client = vault
+      .client()
+      .backoff(fast().max_retries_time(Duration::from_secs(5)))
+      .stderr(Output::writer(log.clone()));
     assert_eq!(read(&client, &foo()).await.expect("second try"), "hunter2");
-    // The backoff waits a millisecond, so a gap of 10 s is the pause of the header; a
-    // gap of 20 s would be the pause waited twice, and the 9 s between leave a loaded
-    // host room.
+    // The line tells the wait that the client chose: the pause of the header and the
+    // backoff of a millisecond, not the pause twice; the gap shows that it was waited.
+    let text = log.text();
+    assert!(text.contains(", sleep 1.001s,"), "{after}: {text}");
     let seen = vault.seen();
     assert_eq!(seen.len(), 2, "{after}");
     let gap = seen[1].at - seen[0].at;
-    assert!(gap >= Duration::from_secs(10), "{after}: {gap:?}");
-    assert!(gap < Duration::from_secs(19), "{after}: {gap:?}");
+    assert!(gap >= Duration::from_secs(1), "{after}: {gap:?}");
   });
-  // Ten times the pause: a hang, not a slow host.
-  tokio::time::timeout(PATIENCE * 4, join_all(cases)).await.expect("in time");
+  tokio::time::timeout(PATIENCE, join_all(cases)).await.expect("in time");
 }
 
 #[tokio::test]
@@ -516,7 +519,7 @@ async fn a_broken_body_is_a_failure() {
     assert_eq!(connections.load(Ordering::SeqCst), want);
   }
   let limited: &'static [u8] = concat!(
-    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3\r\n",
+    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\n",
     "Content-Length: 100\r\n\r\nshort",
   )
   .as_bytes();
@@ -526,15 +529,20 @@ async fn a_broken_body_is_a_failure() {
   )
   .as_bytes();
   let (url, connections, accepted) = raw_server_timed(vec![limited, ok]).await;
-  let client =
-    test_client(&url).backoff(fast().max_retries_time(Duration::from_secs(10)));
+  let log = SharedBuf::default();
+  let client = test_client(&url)
+    .backoff(fast().max_retries_time(Duration::from_secs(10)))
+    .stderr(Output::writer(log.clone()));
   let value = read(&client, &foo()).await;
   assert_eq!(value.expect("after the pause"), "hunter2");
   assert_eq!(connections.load(Ordering::SeqCst), 2);
-  // The backoff waits a millisecond, so a gap of 3 s is the pause of the header.
+  // The line tells the wait that the client chose, the pause of the header and the
+  // backoff of a millisecond; the gap shows that it was waited.
+  let text = log.text();
+  assert!(text.contains(", sleep 2.001s,"), "{text}");
   let accepted = accepted.lock().expect("moments lock").clone();
   let gap = accepted[1] - accepted[0];
-  assert!(gap >= Duration::from_secs(3), "{gap:?}");
+  assert!(gap >= Duration::from_secs(2), "{gap:?}");
 }
 
 // The attempt timeout covers the body: a hanging body of a final status stops the read,

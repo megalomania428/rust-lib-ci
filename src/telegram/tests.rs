@@ -538,12 +538,18 @@ async fn api_error_table() {
       async move { if first { text(status, body) } else { text(200, GOOD) } }.boxed()
     })
     .await;
-    let bot =
-      client(&server.url("/")).backoff(fast().max_retries_time(Duration::from_secs(2)));
+    let log = SharedBuf::default();
+    let bot = client(&server.url("/"))
+      .backoff(fast().max_retries_time(Duration::from_secs(2)))
+      .stderr(Output::writer(log.clone()));
     let start = Instant::now();
     let result = send(&bot).await;
     if matches!(status, 200 | 429) && body == LIMIT {
       result.unwrap();
+      // The line tells the wait that the client chose, `retry_after` and the backoff of
+      // a millisecond; the elapsed time shows that it was waited.
+      let text = log.text();
+      assert!(text.contains(", sleep 1.001s,"), "{text}");
       assert!(start.elapsed() >= Duration::from_secs(1));
       assert_eq!(server.accepted(), 2);
     } else {
@@ -755,10 +761,23 @@ async fn pause_does_not_leak() {
     .boxed()
   })
   .await;
+  let log = SharedBuf::default();
   let bot = client(&server.url("/"))
-    .backoff(fast().max_retries_time(Duration::from_millis(1500)));
+    .backoff(fast().max_retries_time(Duration::from_millis(1500)))
+    .stderr(Output::writer(log.clone()));
   let start = Instant::now();
   send(&bot).await.unwrap();
+  // Go: the pause of the first failure is waited once, and the second failure, which
+  // gives none, waits only the backoff.
+  let text = log.text();
+  let pauses: Vec<&str> = text
+    .lines()
+    .map(|line| {
+      let (_, rest) = line.split_once(", sleep ").expect("a retry line");
+      rest.split_once(',').expect("the pause ends with a comma").0
+    })
+    .collect();
+  assert_eq!(pauses, ["1.001s", "1ms"], "{text}");
   assert!(start.elapsed() >= Duration::from_secs(1));
   assert_eq!(server.accepted(), 3);
 }

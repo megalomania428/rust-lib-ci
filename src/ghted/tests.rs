@@ -1600,21 +1600,27 @@ fn rate_limit_ignores_headers_that_are_not_text() {
 
 #[tokio::test]
 async fn a_rate_limit_pause_is_waited_out_inside_the_budget() {
-  let date = httpdate::fmt_http_date(now() + Duration::from_secs(3));
+  let date = httpdate::fmt_http_date(now() + Duration::from_secs(1));
   let tests =
-    [("403", 403, "3".to_owned()), ("429", 429, "3".to_owned()), ("date", 429, date)];
+    [("403", 403, "1".to_owned()), ("429", 429, "1".to_owned()), ("date", 429, date)];
   for (name, status, after) in tests {
     let seq = Sequence::start(vec![
       Step::new("GET", LATEST, status, "wait").header("Retry-After", after),
       Step::new("GET", LATEST, 200, "{}"),
     ])
     .await;
-    let client = test_client(&seq.url("/")).backoff(fast().max_retries_time(secs(10)));
+    let log = SharedBuf::default();
+    let client = test_client(&seq.url("/"))
+      .backoff(fast().max_retries_time(secs(10)))
+      .stderr(Output::writer(log.clone()));
     get(&client, seq.url(LATEST)).await.expect("the second try works");
-    // The backoff waits a millisecond, so the gap of 3 s is the pause of the header.
+    // The line tells the wait that the client chose, the pause of the header and the
+    // backoff of a millisecond; the gap shows that it was waited.
+    let text = log.text();
+    assert!(text.contains(", sleep 1.001s,"), "{name}: {text}");
     let requests = seq.requests();
     let gap = requests[1].at - requests[0].at;
-    assert!(gap >= secs(3), "{name}: {gap:?}");
+    assert!(gap >= secs(1), "{name}: {gap:?}");
     assert_eq!(seq.calls(), 2, "{name}");
     seq.check();
   }
@@ -1676,26 +1682,28 @@ async fn canceling_a_pause_keeps_the_last_failure() {
 
 #[tokio::test]
 async fn a_pause_is_counted_from_the_end_of_the_error_body() {
-  // The error body takes 10 s, and the clock of the client starts with the first
-  // request. A pause given as a moment ends 12 s after that request, so the client
-  // announces at most 2 s, and a loaded host only shortens it; measured at the headers
-  // it would announce 12 s less the delay of the headers, which stays far above 7 s, and
-  // the retry would come after 21 s.
-  const PAUSE: Duration = Duration::from_secs(40);
-  let date = httpdate::fmt_http_date(now() + Duration::from_secs(12));
-  let reset = (NOW_SECS + 12).to_string();
+  // The server holds the end of the error body for 1.5 s, and the clock of the client
+  // moves 10 s on once the body has ended. A pause given as a moment 11 s on is 1 s when
+  // the clock is read after the body and 11 s when it is read at the headers. A pause
+  // given in seconds lasts from the end of the body: counted from the headers it comes
+  // out shorter by the body, and even the whole seconds of the body leave it short.
+  const SKIP: Duration = Duration::from_secs(10);
+  let date = httpdate::fmt_http_date(now() + SKIP + secs(1));
+  let reset = (NOW_SECS + SKIP.as_secs() + 1).to_string();
+  // The last flag tells whether the pause needs the clock: a pause in seconds does not.
   let tests = [
     (
       "reset",
       403,
       vec![("x-ratelimit-remaining", "0".to_owned()), ("x-ratelimit-reset", reset)],
-      false,
+      true,
     ),
-    ("date", 429, vec![("retry-after", date)], false),
-    ("seconds", 429, vec![("retry-after", PAUSE.as_secs().to_string())], true),
+    ("date", 429, vec![("retry-after", date)], true),
+    ("seconds", 429, vec![("retry-after", "1".to_owned())], false),
   ];
-  // The cases run at once, so the long pauses cost the time of one.
-  let cases = tests.map(|(name, status, headers, from_body_end)| async move {
+  // The cases run at once, so the pauses cost the time of one. A case returns what it
+  // found wrong instead of panicking, so a failure of one does not hide the others.
+  let cases = tests.map(|(name, status, headers, needs_clock)| async move {
     let arrivals = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&arrivals);
     let body_end = Arc::new(Mutex::new(None));
@@ -1712,14 +1720,16 @@ async fn a_pause_is_counted_from_the_end_of_the_error_body() {
         if !first {
           return text(200, "{}");
         }
+        // The end is marked before the connection sends it, so the client can see the
+        // moved clock only after the whole body.
         let body = stream::unfold(0_usize, move |sent| {
           let ended = Arc::clone(&ended);
           async move {
-            if sent == 10 {
+            if sent == 1 {
+              sleep(Duration::from_millis(1500)).await;
               *ended.lock().expect("end lock") = Some(Instant::now());
               return None;
             }
-            sleep(Duration::from_secs(1)).await;
             Some((Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"x"))), sent + 1))
           }
         });
@@ -1737,36 +1747,48 @@ async fn a_pause_is_counted_from_the_end_of_the_error_body() {
     })
     .await;
     let log = SharedBuf::default();
-    let clock = Arc::clone(&arrivals);
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let (read, moved) = (Arc::clone(&reads), Arc::clone(&body_end));
+    // The budget is over the wrong pause of 11 s, so a clock read at the headers fails
+    // the check of the clock reads below instead of ending the budget.
     let client = test_client(&server.url("/"))
-      .backoff(fast().max_retries_time(if from_body_end { PAUSE * 5 } else { secs(30) }))
+      .backoff(fast().max_retries_time(secs(20)))
       .stderr(Output::writer(log.clone()))
       .clock(move || {
-        let first = clock.lock().expect("arrivals lock").first().copied();
-        now() + first.map_or(Duration::ZERO, |at| at.elapsed())
+        let after_body = moved.lock().expect("end lock").is_some();
+        read.lock().expect("reads lock").push(after_body);
+        now() + SKIP * u32::from(after_body)
       });
-    get(&client, server.url(LATEST)).await.expect("the second try fits the budget");
+    let result = get(&client, server.url(LATEST)).await;
+    let reads = reads.lock().expect("reads lock").clone();
+    let text = log.text();
     let arrivals = arrivals.lock().expect("arrivals lock").clone();
-    assert_eq!(arrivals.len(), 2, "{name}");
-    if from_body_end {
-      let end = body_end.lock().expect("end lock").expect("the body ended");
-      let (body, waited) = (end - arrivals[0], arrivals[1] - end);
-      // A pause counted from the headers ends `body` before the right moment; one waited
-      // from the headers and again after the body, `PAUSE - body` after the right one.
-      // The window keeps 9 s from both, as long as the body is not too long.
-      let longest = secs(PAUSE.as_secs() - 18);
-      assert!(body <= longest, "{name}: the body took {body:?}, over {longest:?}");
-      assert!((PAUSE..PAUSE + secs(9)).contains(&waited), "{name}: {waited:?}");
-    } else {
-      let waited = arrivals[1] - arrivals[0];
-      assert!((secs(12)..secs(21)).contains(&waited), "{name}: {waited:?}");
-      let text = log.text();
-      assert!(announced_below(&text, 7.0), "{name}: {text}");
-    }
+    let end = *body_end.lock().expect("end lock");
+    let waited = end.and_then(|end| arrivals.get(1).map(|second| *second - end));
+    // The pause of a second and the backoff of a millisecond, neither shortened by the
+    // body nor doubled. The clock is never read before the body ended, and a pause that
+    // needs it reads it at least once.
+    let checks = [
+      (
+        result.is_ok(),
+        format!("the second try fits the budget: {:?}", result.as_ref().err()),
+      ),
+      (
+        reads.iter().all(|after_body| *after_body) && (!needs_clock || !reads.is_empty()),
+        format!("whether each read of the clock followed the body: {reads:?}"),
+      ),
+      (text.contains(", sleep 1.001s,"), format!("the sleep of a second: {text}")),
+      (arrivals.len() == 2, format!("two requests: {}", arrivals.len())),
+      (waited.is_some_and(|waited| waited >= secs(1)), format!("the wait: {waited:?}")),
+    ];
+    checks
+      .into_iter()
+      .filter_map(|(ok, what)| (!ok).then_some(format!("{name}: {what}")))
+      .collect::<Vec<_>>()
   });
-  // Ten times the longest case, the body and the pause: a hang, not a slow host.
-  let nominal = secs(10) + PAUSE;
-  tokio::time::timeout(nominal * 10, join_all(cases)).await.expect("in time");
+  let failures = tokio::time::timeout(PATIENCE, join_all(cases)).await.expect("in time");
+  let failures = failures.concat();
+  assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// Whether the pause that the retry line in `log` announces is below `limit` seconds.
