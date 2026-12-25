@@ -4,6 +4,7 @@
 // cspell:ignore appimage ghted gaiad idempotence moreutils roles2test dpkg tempfile
 
 use std::collections::HashMap;
+use std::error::Error as _;
 use std::ffi::OsString;
 use std::fs::{self, Permissions};
 use std::io;
@@ -24,11 +25,12 @@ use super::{
 use crate::exec::{self, tests::script};
 use crate::ghted::Client;
 use crate::ghted::download;
+use crate::ghted::download::tests::{cancel_on_line, long_pause};
 use crate::ghted::tests::{Sequence, Step, no_retries};
 use crate::net::Proxy;
 use crate::packages::{self, Ensure};
 use crate::tests::SharedBuf;
-use crate::{Output, git};
+use crate::{Output, fetch, ghted, git};
 
 const LATEST: &str = "/repos/raven428/container-images/releases/latest";
 const DATA: &str = "appimage contents";
@@ -177,6 +179,47 @@ async fn prepare_downloads_with_a_ready_client_as_it_is() {
   let prepare = Prepare { adjust: None, ..host.prepare(&seq, &[]) }.client(client);
   prepare.run(&CancellationToken::new()).await.unwrap();
   seq.check();
+}
+
+#[tokio::test]
+async fn canceling_a_pause_of_the_app_image_download_keeps_the_last_failure() {
+  for api in [true, false] {
+    let steps = if api {
+      vec![Step::new("GET", LATEST, 500, "down")]
+    } else {
+      let asset = Step::new("GET", "/asset", 500, "down");
+      let asset = asset.accept("application/octet-stream");
+      vec![release(LATEST, DEFAULT_APP_IMAGE_NAME), asset]
+    };
+    let transfer = format!("{DEFAULT_APP_IMAGE_NAME}: download failed: ");
+    let line = if api { "GitHub GET failed: " } else { transfer.as_str() };
+    let host = Host::new();
+    let seq = Sequence::start(steps).await;
+    let log = SharedBuf::default();
+    let client = Client::new(APP_IMAGE_REPO)
+      .token("token")
+      .api_url(seq.url("/").as_str())
+      .backoff(long_pause())
+      .no_progress(true)
+      .stderr(Output::writer(log.clone()))
+      .proxy(Proxy::Direct);
+    let prepare = Prepare { adjust: None, ..host.prepare(&seq, &[]) }.client(client);
+    let token = CancellationToken::new();
+    let result = cancel_on_line(&token, &log, line, prepare.run(&token)).await;
+    let error = result.expect_err("canceled");
+    let Error::Canceled { last: Some(last) } = &error else {
+      panic!("want the cancellation with the last failure, got {error}");
+    };
+    let Error::Download(failure) = &**last else { panic!("{last}") };
+    if api {
+      assert!(matches!(failure, download::Error::Release(ghted::Error::Api { .. })));
+    } else {
+      assert!(matches!(failure, download::Error::Fetch(fetch::Error::Status { .. })));
+    }
+    assert_eq!(error.source().expect("the source").to_string(), last.to_string());
+    assert_eq!(host.isolated(), 0);
+    seq.check();
+  }
 }
 
 // Go: Test_fetchAppImage/downloads asset via FetchGitHubRelease and empty options use
@@ -780,7 +823,7 @@ async fn clone_role_refs_reports_bad_settings_and_failures() {
   let clone = CloneRoleRefs { env: set(), ..CloneRoleRefs::new(dir.path()) }
     .role_ref(RoleRef::new("REF", url, "role"))
     .stdout(Output::Null);
-  assert!(matches!(clone.run(&canceled).await, Err(Error::Canceled)));
+  assert!(matches!(clone.run(&canceled).await, Err(Error::Canceled { last: None })));
   assert!(role.is_dir());
   let clone = CloneRoleRefs { env: set(), ..CloneRoleRefs::new(dir.path()) }
     .role_ref(RoleRef::new("REF", url, "role"))
@@ -806,13 +849,19 @@ async fn clone_role_refs_reports_bad_settings_and_failures() {
 fn errors_lift_cancellation_and_wrap_the_rest() {
   let lifted = [
     Error::from(packages::Error::Canceled),
-    Error::from(download::Error::Canceled(None)),
+    Error::from(download::Error::Canceled { last: None }),
     Error::from(exec::Error::Canceled),
     Error::from(git::Error::Canceled),
   ];
   for error in lifted {
-    assert!(matches!(error, Error::Canceled), "{error:?}");
+    assert!(matches!(error, Error::Canceled { last: None }), "{error:?}");
+    assert!(error.source().is_none());
   }
+  let last = Some(Box::new(download::Error::InvalidDigest));
+  let error = Error::from(download::Error::Canceled { last });
+  let Error::Canceled { last: Some(last) } = &error else { panic!("{error}") };
+  assert!(matches!(**last, Error::Download(download::Error::InvalidDigest)), "{last}");
+  assert_eq!(error.source().expect("the source").to_string(), last.to_string());
   let program = PathBuf::from("molecule");
   assert!(matches!(
     Error::from(packages::Error::Invalid("x".to_owned())),

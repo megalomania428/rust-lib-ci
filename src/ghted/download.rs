@@ -20,23 +20,39 @@ use tokio::fs;
 use tokio_util::sync::CancellationToken;
 /// Result of a GitHub asset download.
 pub type Result<T> = std::result::Result<T, Error>;
-type Cause = Box<dyn std::error::Error + Send + Sync>;
 /// Failures of [`Client::download`].
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-  /// The token was canceled, possibly while retrying a request.
+  /// The token was canceled. `last`, when present, is the failure of an earlier attempt
+  /// of the release lookup or the transfer; a cancellation during a pause between
+  /// attempts always has it. `last` is never `Canceled`.
   #[error("release asset download canceled")]
-  Canceled(#[source] Option<Cause>),
-  /// A request exceeded its deadline.
-  #[error("{0}")]
-  Timeout(#[source] Cause),
-  /// The release or asset body did not make enough progress.
-  #[error("{0}")]
-  Stalled(#[source] Cause),
-  /// An argument or a client setting is invalid.
+  Canceled {
+    /// The failure the download was going to repeat after.
+    #[source]
+    last: Option<Box<Error>>,
+  },
+  /// The response headers or the whole response body took too long.
+  #[error("{what} exceeded {limit:?}")]
+  Timeout {
+    /// What was being waited for.
+    what: &'static str,
+    /// The timeout that expired.
+    limit: Duration,
+  },
+  /// The body brought fewer bytes than the limit during one window of the watchdog. A
+  /// release lookup that got no byte for `window` reports a `limit` of 1.
+  #[error("transfer stalled: fewer than {limit} B in {window:?}")]
+  Stalled {
+    /// Bytes expected per window.
+    limit: u64,
+    /// The window.
+    window: Duration,
+  },
+  /// An argument or a client setting is invalid; a lower setting keeps its own text.
   #[error("invalid release download: {0}")]
-  Invalid(#[source] Cause),
+  Invalid(String),
   /// Reading the release failed.
   #[error("release lookup: {0}")]
   Release(#[source] super::Error),
@@ -66,10 +82,12 @@ pub enum Error {
 impl From<super::Error> for Error {
   fn from(error: super::Error) -> Self {
     match error {
-      super::Error::Canceled { .. } => Self::Canceled(Some(Box::new(error))),
-      super::Error::Timeout { .. } => Self::Timeout(Box::new(error)),
-      super::Error::Stalled(_) => Self::Stalled(Box::new(error)),
-      super::Error::Invalid(_) => Self::Invalid(Box::new(error)),
+      super::Error::Canceled { last } => {
+        Self::Canceled { last: last.map(|last| Box::new(Self::from(*last))) }
+      }
+      super::Error::Timeout { what, limit } => Self::Timeout { what, limit },
+      super::Error::Stalled(window) => Self::Stalled { limit: 1, window },
+      super::Error::Invalid(_) => Self::Invalid(error.to_string()),
       _ => Self::Release(error),
     }
   }
@@ -77,10 +95,12 @@ impl From<super::Error> for Error {
 impl From<fetch::Error> for Error {
   fn from(error: fetch::Error) -> Self {
     match error {
-      fetch::Error::Canceled { .. } => Self::Canceled(Some(Box::new(error))),
-      fetch::Error::Timeout { .. } => Self::Timeout(Box::new(error)),
-      fetch::Error::Stalled { .. } => Self::Stalled(Box::new(error)),
-      fetch::Error::Invalid(_) => Self::Invalid(Box::new(error)),
+      fetch::Error::Canceled { last } => {
+        Self::Canceled { last: last.map(|last| Box::new(Self::from(*last))) }
+      }
+      fetch::Error::Timeout { what, limit } => Self::Timeout { what, limit },
+      fetch::Error::Stalled { limit, window } => Self::Stalled { limit, window },
+      fetch::Error::Invalid(_) => Self::Invalid(error.to_string()),
       _ => Self::Fetch(error),
     }
   }
@@ -281,7 +301,7 @@ fn label(name: &str) -> String {
   result
 }
 fn active(token: &CancellationToken) -> Result<()> {
-  if token.is_cancelled() { Err(Error::Canceled(None)) } else { Ok(()) }
+  if token.is_cancelled() { Err(Error::Canceled { last: None }) } else { Ok(()) }
 }
 async fn regular(path: &Path, stage: Stage, observe: Option<Observe>) -> bool {
   dependency(fs::symlink_metadata(path), stage, observe)
@@ -324,7 +344,8 @@ async fn dependency<T>(
   .await
 }
 async fn local<T>(token: &CancellationToken, work: impl Future<Output = T>) -> Result<T> {
-  let value = token.run_until_cancelled(work).await.ok_or(Error::Canceled(None))?;
+  let value =
+    token.run_until_cancelled(work).await.ok_or(Error::Canceled { last: None })?;
   active(token)?;
   Ok(value)
 }
@@ -433,7 +454,7 @@ impl Client {
     phase: &str,
   ) -> Result<PathBuf> {
     let (tap, wait) = hooks;
-    if matches!(error, Error::Canceled(_) | Error::Invalid(_)) {
+    if matches!(error, Error::Canceled { .. } | Error::Invalid(_)) {
       return Err(error);
     }
     tap(token, Stage::Fallback);
@@ -454,4 +475,4 @@ impl Client {
   }
 }
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
