@@ -13,7 +13,7 @@ The package is `rust-lib-ci`, the library is `ci`, so code refers to it as `ci::
 
 ```toml
 [dependencies]
-rust-lib-ci = { git = "https://github.com/megalomania428/rust-lib-ci", tag = "v0.1.0" }
+rust-lib-ci = { git = "https://github.com/megalomania428/rust-lib-ci", tag = "v1.0.0" }
 tokio = { version = "1", features = ["fs", "io-util"] }
 tokio-util = "0.7"
 ```
@@ -73,6 +73,8 @@ async fn fetch_tool(token: &CancellationToken) -> Result<(), Box<dyn std::error:
 
 `fallback_to_existing(true)` returns an existing regular file when the final lookup or transfer fails, a downloaded checksum mismatch included. It never hides cancellation, invalid settings, a failed preparation of the directory or rejected metadata.
 
+Failures are `ghted::download::Error`. `Canceled { last }` may carry the failure of an earlier attempt of the lookup or the transfer and always does after a cancellation during a pause between attempts. `Timeout { what, limit }` and `Stalled { limit, window }` have the same fields whichever step failed, and a lookup body that sent no byte for `d` is `Stalled { limit: 1, window: d }`. `Invalid` holds the whole message of the lower error, such as `invalid download settings: …` or `invalid GitHub client setting: …`, not its fields. `Release` and `Fetch` keep the other failures of the lookup and the transfer.
+
 The first asset URL must have the origin of the configured API; a redirect to another origin drops the credentials. `skip_verify(true)` ignores the digest, so a matching local file is not reused without a download; `fallback_to_existing(true)` still returns an existing file after the final failure. Retries of the asset itself ignore `Retry-After`.
 
 ## Molecule test setup
@@ -80,6 +82,8 @@ The first asset URL must have the origin of the configured API; a redirect to an
 `ci::molecule::Prepare` prepares a host for `molecule` tests of an Ansible role. It downloads the Ansible `AppImage` from `raven428/container-images` into `<home>/bin` with the token of `ANSIBLE_GITHUB_TOKEN` or `GITHUB_TOKEN`, or anonymously, picks `ANSIBLE_ROLES_PATH` and the log prefix and links the role into the roles path.
 
 A regular file already in `<home>/bin` is kept when it matches the digest of the release and is used when the release lookup or the transfer fails. With `.isolated(prefix)` the paths live in a fresh `<base>/<prefix>-tests-<uuid>` directory with mode `0700`, which the caller removes.
+
+A cancellation during a pause between attempts of the `AppImage` download gives `Error::Canceled { last }` with the failure of the last attempt as `Error::Download`; cancellations of commands, Git and packages have no `last`.
 
 `Create` and `RunGroup` run `molecule create` and the converge and idempotence steps with `ANSIBLE_LOG_PATH`; `CloneRoleRefs` replaces roles with Git refs named by environment variables.
 
@@ -205,7 +209,7 @@ Every operation is a builder written by hand and named by a noun in its module: 
 
 The async method that starts the work takes a `CancellationToken` first: `run` performs an action, `output` also captures the output, `send` sends a message. Clients name their methods after the operation, for example `ghted::Client::ensure_release(&token, EnsureRelease::new(tag))`.
 
-Each module has its own `Error` and `Result`, except `progress`, whose bars ignore write errors; `Canceled`, `Timeout` and `Stalled` mean the same everywhere. A result of several values is a struct with public fields and `#[non_exhaustive]`.
+Each module has its own `Error` and `Result`, except `progress`, whose bars ignore write errors; `Canceled`, `Timeout` and `Stalled` mean the same everywhere. A module that retries failed attempts, itself or through a module it calls, has `Canceled { last }`: `last`, when present, is the failure of an earlier attempt, never `Canceled`, and a cancellation during a pause between attempts always has it. A module without such retries has no `last`. Variants hold typed values, so callers `match` them without `downcast`. A result of several values is a struct with public fields and `#[non_exhaustive]`.
 
 Output streams are `ci::Output`: `Inherit` by default, `Null` or `Writer`. `Inherit` hands the descriptor of the process to a child; `ci::SharedOutput` gives one output to several runs in a row and keeps the order of their lines.
 
@@ -335,7 +339,7 @@ async fn pull(token: &CancellationToken) -> ci::retry::Result<(), Error> {
 - raise the version in one commit: `version` in `Cargo.toml`, the package entry in `Cargo.lock` and the tag in "Installation"; merge it into `master` once the job `tests` passes:
 
   ```bash
-  version=0.1.1 &&
+  version=1.0.0 &&
     git switch -c "release-v${version}" &&
     sed -i "/^\[package\]/,/^\[/ s/^version = \".*\"/version = \"${version}\"/" Cargo.toml &&
     sed -i "s/tag = \"v[^\"]*\"/tag = \"v${version}\"/" README.md &&
