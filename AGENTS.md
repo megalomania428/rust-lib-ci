@@ -102,7 +102,9 @@ Examples live in the crate documentation (`src/lib.rs`) and in `README.md`; a Ru
 - The switch of a progress bar is `.no_progress(bool)` everywhere.
 - Results of several values are structs with public fields and `#[non_exhaustive]`, without getters.
 - Errors: every module except `progress` has `pub enum Error` with `#[non_exhaustive]`, derived with `thiserror`, and `pub type Result<T> = std::result::Result<T, Error>`; `retry::Error<E>` is the only generic one.
-  - Variants `Canceled` (the token was canceled, with the `last` failure when a client retries), `Timeout` (a timeout expired), `Stalled` (the watchdog saw no bytes) and wrappers such as `Io` and `Http` with `source()`.
+  - Variants `Canceled` (the token was canceled), `Timeout` (a timeout expired), `Stalled` (the watchdog saw no bytes) and wrappers such as `Io` and `Http` with `source()`.
+  - A module that retries failed attempts, itself or through a module it calls, has `Canceled { last: Option<Box<Error>> }`: `last`, when present, is the failure of an earlier attempt translated into the module's own `Error`, never `Canceled`, and a cancellation during a pause between attempts always has it. A module without such retries has no `last`; waiting for a lock is not a retry.
+  - Variants hold typed values, never `Box<dyn Error>`: a composite operation translates lower errors into its own variants, so callers `match` them without `downcast`.
   - There is no crate-wide error type.
 - Output streams are `ci::Output`: `Inherit` (default), `Null` or `Writer(Box<dyn Write + Send>)`, built with `Output::writer(w)`. Builders take them with `.stdout(Output)` and `.stderr(Output)` only.
   - `Inherit` hands the descriptor of the current process to a child directly, without a pipe. Only an `Inherit` stderr is checked for a terminal; a `Writer` renders a progress bar in CI mode unless `ci_mode(false)` is set.

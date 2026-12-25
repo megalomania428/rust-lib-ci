@@ -1,9 +1,10 @@
 //! Release asset downloads against local GitHub and storage servers.
 // cspell:ignore ghted tokio reqwest octet tempfile serde symlink ratelimit
 use super::{Download, Error, Stage, digest, regular};
-use crate::exec::tests::PATIENCE;
+use crate::exec::tests::{PATIENCE, eventually};
 use crate::ghted::tests::{Sequence, Step, fast, test_client};
 use crate::net::tests::{Server, slow, text};
+use crate::retry::Backoff;
 use crate::tests::{FailingWriter, SharedBuf};
 use crate::{Output, fetch, ghted};
 use futures_util::FutureExt;
@@ -64,6 +65,34 @@ fn cached(dir: &TempDir) -> PathBuf {
 }
 fn mode(path: &Path) -> u32 {
   fs::metadata(path).expect("file metadata").permissions().mode() & 0o777
+}
+/// Backoff whose first pause of a minute outlasts any test, so a cancellation on the
+/// failure line always lands in the pause.
+pub(crate) fn long_pause() -> Backoff {
+  Backoff::new()
+    .max_retries_time(Duration::from_secs(600))
+    .initial(Duration::from_secs(60))
+    .cap(Duration::from_secs(60))
+}
+/// Runs `work` and cancels `token` once a line of `log` holds `failure` and the pause
+/// that `retry` announces just before it sleeps; a fallback line has no pause.
+pub(crate) async fn cancel_on_line<T>(
+  token: &CancellationToken,
+  log: &SharedBuf,
+  failure: &str,
+  work: impl std::future::Future<Output = T>,
+) -> T {
+  let cancel = async {
+    let paused = || {
+      let text = log.text();
+      text.lines().any(|line| line.contains(failure) && line.contains(", sleep "))
+    };
+    assert!(eventually(paused).await, "no pause after {failure:?}: {}", log.text());
+    token.cancel();
+  };
+  // The line has its own patience inside, the end of the canceled work another one.
+  let joined = tokio::time::timeout(PATIENCE * 2, async { tokio::join!(work, cancel) });
+  joined.await.expect("in time").0
 }
 #[test]
 fn digest_requires_a_supported_algorithm_and_complete_hex() {
@@ -460,9 +489,10 @@ async fn watchdog_settings_reach_the_asset_body() {
   .await
   .expect("asset watchdog fires")
   .unwrap_err();
-  let Error::Stalled(cause) = error else { panic!("wrong error: {error}") };
-  assert!(matches!(cause.downcast_ref::<fetch::Error>(),
-    Some(fetch::Error::Stalled { limit: 1024, window: actual }) if *actual == window));
+  assert!(
+    matches!(error, Error::Stalled { limit: 1024, window: actual } if actual == window),
+    "wrong error: {error}"
+  );
 }
 #[tokio::test]
 async fn cancellation_never_returns_a_cached_file() {
@@ -478,7 +508,7 @@ async fn cancellation_never_returns_a_cached_file() {
   let client = test_client(&server.url("/"));
   for _ in 0..2 {
     let result = client.download(&token, options(&dir).fallback_to_existing(true)).await;
-    assert!(matches!(result, Err(Error::Canceled(_))));
+    assert!(matches!(result, Err(Error::Canceled { .. })));
   }
   assert_eq!(server.accepted(), 1);
 }
@@ -499,7 +529,7 @@ async fn local_wait_observes_cancellation_and_read_errors_are_cache_misses() {
       }
     };
     let result = super::local(&token, work).await;
-    assert_eq!(matches!(result, Err(Error::Canceled(_))), cancel);
+    assert_eq!(matches!(result, Err(Error::Canceled { last: None })), cancel);
     assert_eq!(result.is_ok(), !cancel);
   }
 }
@@ -523,41 +553,96 @@ async fn cancellation_from_a_diagnostic_writer_beats_local_success() {
     let writer = || Output::writer(CancelOnWrite(token.clone()));
     let client = test_client(&seq.url("/")).stderr(writer());
     let job = options(&dir).stdout(writer()).fallback_to_existing(true);
-    assert!(matches!(client.download(&token, job).await, Err(Error::Canceled(_))));
+    assert!(matches!(client.download(&token, job).await, Err(Error::Canceled { .. })));
     assert!(token.is_cancelled());
     seq.check();
   }
 }
 #[test]
-fn typed_failures_keep_the_original_source() {
+fn typed_failures_carry_the_fields_of_both_layers() {
   let limit = Duration::from_secs(1);
+  let window = Duration::from_secs(2);
   let what = "headers";
   for err in [
     Error::from(ghted::Error::Timeout { what, limit }),
     Error::from(fetch::Error::Timeout { what, limit }),
   ] {
-    assert!(matches!(err, Error::Timeout(_)));
-    assert!(err.to_string().contains(what));
-    assert!(err.source().is_some());
+    assert!(matches!(err, Error::Timeout { what: "headers", limit: l } if l == limit));
+    assert_eq!(err.to_string(), "headers exceeded 1s");
+    assert!(err.source().is_none());
   }
-  let stalled = Error::from(ghted::Error::Stalled(limit));
-  assert!(matches!(stalled, Error::Stalled(_)));
+  let stalled = Error::from(ghted::Error::Stalled(window));
+  assert!(matches!(stalled, Error::Stalled { limit: 1, window: w } if w == window));
+  assert_eq!(stalled.to_string(), "transfer stalled: fewer than 1 B in 2s");
+  let stalled = Error::from(fetch::Error::Stalled { limit: 1024, window });
+  assert!(matches!(stalled, Error::Stalled { limit: 1024, window: w } if w == window));
+  assert_eq!(stalled.to_string(), "transfer stalled: fewer than 1024 B in 2s");
+  let invalid = Error::from(ghted::Error::Invalid("blank token"));
+  let setting = "invalid GitHub client setting: blank token";
+  assert!(matches!(&invalid, Error::Invalid(text) if text == setting), "{invalid}");
+  assert_eq!(invalid.to_string(), format!("invalid release download: {setting}"));
   let invalid = Error::from(fetch::Error::Invalid("bad value".to_owned()));
-  assert!(matches!(invalid, Error::Invalid(_)));
+  let setting = "invalid download settings: bad value";
+  assert!(matches!(&invalid, Error::Invalid(text) if text == setting), "{invalid}");
   for err in [
     Error::from(ghted::Error::Canceled { last: None }),
     Error::from(fetch::Error::Canceled { last: None }),
   ] {
-    assert!(matches!(err, Error::Canceled(Some(_))));
-    assert!(err.source().is_some());
+    assert!(matches!(err, Error::Canceled { last: None }), "{err}");
+    assert!(err.source().is_none());
+  }
+  let lookup = Box::new(ghted::Error::Stalled(window));
+  let err = Error::from(ghted::Error::Canceled { last: Some(lookup) });
+  let Error::Canceled { last: Some(last) } = &err else { panic!("{err}") };
+  assert!(matches!(**last, Error::Stalled { limit: 1, window: w } if w == window));
+  assert_eq!(err.source().expect("the source").to_string(), last.to_string());
+  let transfer = Box::new(fetch::Error::Timeout { what, limit });
+  let err = Error::from(fetch::Error::Canceled { last: Some(transfer) });
+  let Error::Canceled { last: Some(last) } = &err else { panic!("{err}") };
+  assert!(matches!(**last, Error::Timeout { what: "headers", limit: l } if l == limit));
+  assert_eq!(err.source().expect("the source").to_string(), "headers exceeded 1s");
+}
+#[tokio::test]
+async fn canceling_a_pause_keeps_the_typed_last_failure() {
+  for api in [true, false] {
+    let steps = if api {
+      vec![Step::new("GET", LATEST, 500, "down")]
+    } else {
+      vec![release(LATEST, URL, ""), asset(500, "down")]
+    };
+    let line = if api { "GitHub GET failed: " } else { "tool.bin: download failed: " };
+    let seq = Sequence::start(steps).await;
+    let dir = workspace();
+    let path = cached(&dir);
+    let log = SharedBuf::default();
+    let output = Output::writer(log.clone());
+    let client = test_client(&seq.url("/")).backoff(long_pause()).stderr(output);
+    let token = CancellationToken::new();
+    let job = options(&dir).fallback_to_existing(true);
+    let result = cancel_on_line(&token, &log, line, client.download(&token, job)).await;
+    let err = result.expect_err("canceled");
+    let Error::Canceled { last: Some(last) } = &err else {
+      panic!("want the cancellation with the last failure, got {err}");
+    };
+    if api {
+      assert!(matches!(**last, Error::Release(ghted::Error::Api { status: 500, .. })));
+    } else {
+      assert!(matches!(**last, Error::Fetch(fetch::Error::Status { .. })), "{last}");
+    }
+    assert_eq!(err.source().expect("the source").to_string(), last.to_string());
+    assert_eq!(fs::read_to_string(path).unwrap(), "old");
+    seq.check();
   }
 }
 #[test]
 fn all_error_displays_include_their_meaning_and_fields() {
   let errors = [
-    (Error::Canceled(None), vec!["cancel"]),
-    (Error::Timeout("deadline cause".into()), vec!["deadline cause"]),
-    (Error::Stalled("stalled cause".into()), vec!["stalled cause"]),
+    (Error::Canceled { last: None }, vec!["cancel"]),
+    (
+      Error::Timeout { what: "headers", limit: Duration::from_secs(3) },
+      vec!["headers", "3s"],
+    ),
+    (Error::Stalled { limit: 512, window: Duration::from_secs(4) }, vec!["512 B", "4s"]),
     (Error::Invalid("invalid cause".into()), vec!["invalid", "invalid cause"]),
     (
       Error::Release(ghted::Error::Invalid("release cause")),
@@ -604,7 +689,7 @@ async fn cancellation_after_selection(url: &str, hash: &str) {
     job.tap = cancel_at::<{ Stage::Selected as u8 }>;
     let result =
       test_client(&seq.url("/")).download(&CancellationToken::new(), job).await;
-    assert!(matches!(result, Err(Error::Canceled(_))), "{result:?}");
+    assert!(matches!(result, Err(Error::Canceled { .. })), "{result:?}");
     assert_eq!(fs::read_to_string(path).unwrap(), "old");
     seq.check();
   }
@@ -737,7 +822,7 @@ fn pending_local_dependencies_are_interrupted_by_cancellation() {
       let result = tokio::time::timeout(PATIENCE, &mut future)
         .await
         .expect("cancellation did not interrupt the dependency");
-      assert!(matches!(result, Err(Error::Canceled(_))));
+      assert!(matches!(result, Err(Error::Canceled { .. })));
       assert_eq!(fs::read_to_string(path).unwrap(), "old");
       seq.check();
       drop(release);
@@ -763,7 +848,7 @@ async fn cancellation_during_each_local_wait_is_reported() {
     job.tap = tap;
     let token = CancellationToken::new();
     let result = test_client(&seq.url("/")).download(&token, job).await;
-    assert!(matches!(result, Err(Error::Canceled(_))));
+    assert!(matches!(result, Err(Error::Canceled { .. })));
     assert_eq!(fs::read_to_string(dir.path().join(NAME)).unwrap(), "old");
     seq.check();
   }

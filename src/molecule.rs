@@ -107,9 +107,15 @@ const STEPS: [(&str, &str); 5] = [
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-  /// The token was canceled.
+  /// The token was canceled. `last`, when present, is the failure of an earlier attempt
+  /// of the `AppImage` download; a cancellation during a pause between its attempts
+  /// always has it. `last` is never `Canceled`.
   #[error("canceled")]
-  Canceled,
+  Canceled {
+    /// The failure the download was going to repeat after.
+    #[source]
+    last: Option<Box<Error>>,
+  },
   /// A setting or a variable is empty or malformed; nothing was changed.
   #[error("invalid molecule settings: {0}")]
   Invalid(String),
@@ -138,7 +144,7 @@ pub enum Error {
 impl From<packages::Error> for Error {
   fn from(err: packages::Error) -> Self {
     match err {
-      packages::Error::Canceled => Self::Canceled,
+      packages::Error::Canceled => Self::Canceled { last: None },
       err => Self::Packages(err),
     }
   }
@@ -147,7 +153,9 @@ impl From<packages::Error> for Error {
 impl From<download::Error> for Error {
   fn from(err: download::Error) -> Self {
     match err {
-      download::Error::Canceled(_) => Self::Canceled,
+      download::Error::Canceled { last } => {
+        Self::Canceled { last: last.map(|last| Box::new(Self::from(*last))) }
+      }
       err => Self::Download(err),
     }
   }
@@ -155,14 +163,17 @@ impl From<download::Error> for Error {
 
 impl From<exec::Error> for Error {
   fn from(err: exec::Error) -> Self {
-    if matches!(err, exec::Error::Canceled) { Self::Canceled } else { Self::Exec(err) }
+    match err {
+      exec::Error::Canceled => Self::Canceled { last: None },
+      err => Self::Exec(err),
+    }
   }
 }
 
 impl From<git::Error> for Error {
   fn from(err: git::Error) -> Self {
     match err {
-      git::Error::Canceled => Self::Canceled,
+      git::Error::Canceled => Self::Canceled { last: None },
       err => Self::Git(err),
     }
   }
@@ -983,7 +994,7 @@ impl CloneRoleRefs {
       let _ = writeln!(stdout, "{}={value}", role.env_var);
       // The old role goes only for a clone that can still start.
       if token.is_cancelled() {
-        return Err(Error::Canceled);
+        return Err(Error::Canceled { last: None });
       }
       let target = self.roles_path.join(&role.role_dir);
       remove_all(&target).await.map_err(|source| Error::Io {
